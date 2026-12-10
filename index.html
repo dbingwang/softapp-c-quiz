@@ -2580,7 +2580,8 @@
       if (isPracticeAnswered) {
         fb.classList.remove("hidden");
         if (userAns === q.a) {
-          const mEntry = db.students[currentUser].mistakes[q.id];
+          const curStu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
+          const mEntry = curStu ? curStu.mistakes[q.id] : null;
           const streakNote = mEntry
             ? `（錯題本連對進度：交卷後將累計為 ${Math.min(3, (mEntry.streak || 0) + 1)}/3 次，滿 3 次自動移出）`
             : "";
@@ -2588,10 +2589,12 @@
           fb.innerHTML = `<span>✅ <strong>答對了！</strong> 正確答案為 ${NUM_CIRCLES[q.a - 1]} ${escapeHtml(q.o[q.a - 1])} ${streakNote}</span>`;
         } else {
           fb.className = "mt-5 p-4 rounded-xl text-sm bg-rose-50 border border-rose-200 text-rose-800";
-          fb.innerHTML = `❌ <strong>答錯了</strong>（已自動收錄至錯題本）。正確答案為 <strong>${NUM_CIRCLES[q.a - 1]} ${escapeHtml(q.o[q.a - 1])}</strong>`;
+          const mistakeNote = (currentUser && db.students[currentUser]) ? "（已自動收錄至錯題本）" : "（老師試玩預覽模式）";
+          fb.innerHTML = `❌ <strong>答錯了</strong>${mistakeNote}。正確答案為 <strong>${NUM_CIRCLES[q.a - 1]} ${escapeHtml(q.o[q.a - 1])}</strong>`;
         }
       } else {
         fb.classList.add("hidden");
+        fb.innerHTML = "";
       }
 
       document.getElementById("btn-prev-q").disabled = idx === 0;
@@ -2672,8 +2675,13 @@
           onClick: () => {
             if (timerInterval) clearInterval(timerInterval);
             if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-            renderDashboard();
-            showView("view-dashboard");
+            if (currentUser && db.students[currentUser]) {
+              renderDashboard();
+              showView("view-dashboard");
+            } else {
+              renderTeacherDashboard();
+              showView("view-teacher");
+            }
           }
         }
       ]);
@@ -2695,7 +2703,7 @@
       if (timerInterval) clearInterval(timerInterval);
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 
-      const stu = db.students[currentUser];
+      const stu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
       const total = quizState.questions.length;
       let correct = 0;
       const wrongQuestions = [];
@@ -2706,7 +2714,7 @@
         const ans = quizState.answers[i];
         if (ans === q.a) {
           correct++;
-          if (stu.mistakes[q.id]) {
+          if (stu && stu.mistakes[q.id]) {
             const nextStreak = (stu.mistakes[q.id].streak || 0) + 1;
             if (nextStreak >= 3) {
               delete stu.mistakes[q.id];
@@ -2718,13 +2726,15 @@
           }
         } else {
           wrongQuestions.push({ q, ans });
-          const prev = stu.mistakes[q.id] || { count: 0 };
-          stu.mistakes[q.id] = {
-            count: prev.count + 1,
-            streak: 0,
-            lastWrong: ans || 0,
-            updatedAt: nowIso
-          };
+          if (stu) {
+            const prev = stu.mistakes[q.id] || { count: 0 };
+            stu.mistakes[q.id] = {
+              count: prev.count + 1,
+              streak: 0,
+              lastWrong: ans || 0,
+              updatedAt: nowIso
+            };
+          }
         }
       });
       if (graduatedCount > 0) {
@@ -2736,28 +2746,31 @@
         window._qCooldownTimer = null;
       }
       const clearedBoss = (quizState.heroPos || 0) >= (quizState.stageGoal || total);
-      if (clearedBoss) {
-        stu.dragonBadges = (stu.dragonBadges || 0) + 1;
-      }
       const score = Math.round((correct / total) * 100);
       const elapsedSec = Math.max(1, Math.round((Date.now() - quizState.startTime) / 1000));
-      stu.history.unshift({
-        date: nowIso,
-        weekId: getWeekId(nowIso),
-        scope: quizState.scopeLabel,
-        total,
-        correct,
-        score,
-        heroPos: quizState.heroPos || 0,
-        stageGoal: quizState.stageGoal || total,
-        maxCombo: quizState.maxCombo || 0,
-        dragonCleared: clearedBoss,
-        elapsedSec
-      });
-      if (stu.history.length > 50) stu.history.length = 50;
 
-      saveDB();
-      syncStudentToCloud(currentUser);
+      if (stu) {
+        if (clearedBoss) {
+          stu.dragonBadges = (stu.dragonBadges || 0) + 1;
+        }
+        stu.history.unshift({
+          date: nowIso,
+          weekId: getWeekId(nowIso),
+          scope: quizState.scopeLabel,
+          total,
+          correct,
+          score,
+          heroPos: quizState.heroPos || 0,
+          stageGoal: quizState.stageGoal || total,
+          maxCombo: quizState.maxCombo || 0,
+          dragonCleared: clearedBoss,
+          elapsedSec
+        });
+        if (stu.history.length > 50) stu.history.length = 50;
+
+        saveDB();
+        syncStudentToCloud(currentUser);
+      }
 
       // Render Result View
       const mm = Math.floor(elapsedSec / 60);
@@ -2768,7 +2781,8 @@
       const rpgBadge = document.getElementById("res-rpg-badge");
       if (rpgBadge) {
         const cleared = quizState.heroPos >= quizState.stageGoal;
-        rpgBadge.textContent = `${cleared ? "🐉 擊敗魔王！獲得屠龍徽章 +1（累計 " + (stu.dragonBadges || 0) + " 枚）｜" : "⚔️ 勇者推進至"} 第 ${quizState.heroPos} / ${quizState.stageGoal} 格｜最高 ${quizState.maxCombo} 連勝`;
+        const badgeCountText = stu ? `（累計 ${stu.dragonBadges || 0} 枚）` : "（老師預覽模式）";
+        rpgBadge.textContent = `${cleared ? "🐉 擊敗魔王！獲得屠龍徽章 +1" + badgeCountText + "｜" : "⚔️ 勇者推進至"} 第 ${quizState.heroPos} / ${quizState.stageGoal} 格｜最高 ${quizState.maxCombo} 連勝`;
       }
 
       const retryBtn = document.getElementById("btn-res-retry-wrong");
@@ -2822,8 +2836,13 @@
     }
     document.getElementById("res-only-wrong").addEventListener("change", renderResultDetails);
     document.getElementById("btn-res-home").addEventListener("click", () => {
-      renderDashboard();
-      showView("view-dashboard");
+      if (currentUser && db.students[currentUser]) {
+        renderDashboard();
+        showView("view-dashboard");
+      } else {
+        renderTeacherDashboard();
+        showView("view-teacher");
+      }
     });
 
     // =========================================================
