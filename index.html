@@ -139,7 +139,7 @@
         <div class="mt-5 pt-5 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
           <span>支援 40~60 分鐘限時模擬</span>
           <button id="btn-demo-fill" type="button" class="text-indigo-600 hover:underline font-medium">
-            快速體驗（座號 01）
+            快速體驗（座號 00）
           </button>
         </div>
       </div>
@@ -746,7 +746,9 @@
     // =========================================================
     // 2. STATE & STORAGE HELPERS
     // =========================================================
+    const MISSION_CLOUD_KEY = "__SYSTEM_MISSION__";
     const DEFAULT_MISSION_CONFIG = {
+      missionId: "M-DEFAULT",
       title: "證照試煉島｜第一～六單元冒險",
       units: [1, 2, 3, 4, 5, 6],
       selectMode: "count",
@@ -784,6 +786,9 @@
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === "object") {
             db.students = parsed.students || {};
+            Object.keys(db.students).forEach(k => {
+              if (k.startsWith("__SYSTEM_")) delete db.students[k];
+            });
             db.cloudUrl = parsed.cloudUrl || DEFAULT_CLOUD_API_URL;
             if (parsed.missionConfig) {
               db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...parsed.missionConfig };
@@ -913,12 +918,42 @@
       }
     }
 
+    async function syncMissionToCloud() {
+      if (!db.cloudUrl) return false;
+      const res = await cloudRequest({
+        action: "saveStudent",
+        student: {
+          id: MISSION_CLOUD_KEY,
+          className: "SYSTEM",
+          seat: "MISSION",
+          name: "老師派發戰役設定",
+          missionConfig: db.missionConfig
+        }
+      });
+      return !!(res && res.ok);
+    }
+
+    async function fetchMissionFromCloud() {
+      if (!db.cloudUrl) return false;
+      const res = await cloudRequest({ action: "getStudent", seat: MISSION_CLOUD_KEY });
+      if (res && res.ok && res.student && res.student.missionConfig) {
+        db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...res.student.missionConfig };
+        saveDB();
+        return true;
+      }
+      return false;
+    }
+
     async function fetchAllFromCloud() {
       if (!db.cloudUrl) return false;
       const res = await cloudRequest({ action: "getAll" });
       if (res && res.ok && res.students) {
         Object.keys(res.students).forEach(seat => {
-          db.students[seat] = res.students[seat];
+          if (seat === MISSION_CLOUD_KEY && res.students[seat] && res.students[seat].missionConfig) {
+            db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...res.students[seat].missionConfig };
+          } else if (!seat.startsWith("__SYSTEM_")) {
+            db.students[seat] = res.students[seat];
+          }
         });
         saveDB();
         return true;
@@ -1018,18 +1053,21 @@
       currentUser = key;
       document.getElementById("login-pwd").value = "";
       document.getElementById("login-pwd-confirm").value = "";
+      if (db.cloudUrl) {
+        await fetchMissionFromCloud();
+      }
       renderDashboard();
       showView("view-dashboard");
     });
 
     document.getElementById("btn-demo-fill").addEventListener("click", () => {
       classSelect.value = "電僑三孝A";
-      seatInput.value = "01";
+      seatInput.value = "00";
       checkSeatRegistration();
       document.getElementById("login-name").value = "測試同學";
       document.getElementById("login-pwd").value = "1234";
       document.getElementById("login-pwd-confirm").value = "1234";
-      showToast("已填入 電僑三孝A 座號 01，請按「登入 / 開始練習」", "info");
+      showToast("已填入 電僑三孝A 座號 00，請按「登入 / 開始練習」", "info");
     });
 
     document.getElementById("btn-logout").addEventListener("click", () => {
@@ -1532,9 +1570,17 @@
 
 
 
+    function generateMissionId() {
+      const d = new Date();
+      const pad = n => String(n).padStart(2, "0");
+      const rand = Math.floor(10 + Math.random() * 90);
+      return `M${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}-${rand}`;
+    }
+
     function getConfigFromTeacherForm() {
       const units = Array.from(document.querySelectorAll(".unit-cb:checked")).map(cb => parseInt(cb.value, 10));
       return {
+        missionId: generateMissionId(),
         title: "證照試煉島｜" + (units.length === 6 ? "第一～六單元" : units.map(u => "單元" + u).join("、")),
         units: units.length ? units : [1, 2, 3, 4, 5, 6],
         selectMode: typeof selectMode !== "undefined" ? selectMode : "count",
@@ -1562,7 +1608,9 @@
       if (!titleEl || !specsEl) return;
 
       titleEl.textContent = cfg.title || DEFAULT_MISSION_CONFIG.title;
-      updEl.textContent = cfg.updatedAt ? `老師派發於 ${new Date(cfg.updatedAt).toLocaleString("zh-TW", { hour12: false })}` : "依老師預設戰役開戰";
+      const mIdText = cfg.missionId ? `戰役代碼 ${cfg.missionId}` : "預設戰役";
+      const timeText = cfg.updatedAt ? ` · 派發於 ${new Date(cfg.updatedAt).toLocaleString("zh-TW", { hour12: false })}` : "";
+      updEl.textContent = `${mIdText}${timeText}（全四班同步）`;
 
       const unitText = cfg.units.length === 6 ? "第 1～6 單元" : cfg.units.map(u => `單元${u}`).join("、");
       const modeText = cfg.selectMode === "range" ? "指定題號範圍" : cfg.selectMode === "bank" ? `小題庫(每${cfg.bankSize}題)` : `抽題 ${cfg.qcount} 題`;
@@ -1586,7 +1634,7 @@
 
     const saveMissionBtn = document.getElementById("btn-save-mission");
     if (saveMissionBtn) {
-      saveMissionBtn.addEventListener("click", () => {
+      saveMissionBtn.addEventListener("click", async () => {
         const selectedUnits = Array.from(document.querySelectorAll(".unit-cb:checked")).map(cb => parseInt(cb.value, 10));
         if (selectedUnits.length === 0) {
           showToast("請至少選擇一個單元", "error");
@@ -1596,9 +1644,39 @@
         saveDB();
         renderStudentMissionCard();
         const badge = document.getElementById("teacher-mission-saved-badge");
-        if (badge) badge.textContent = "✓ 剛剛已派發給學生";
-        showToast("✅ 已儲存並派發戰役設定！學生登入後即可直接參戰", "success");
+        if (badge) badge.textContent = "⏳ 正在同步至雲端...";
+        const cloudOk = await syncMissionToCloud();
+        renderTeacherDashboard();
+        if (cloudOk) {
+          if (badge) badge.textContent = `✓ 已雲端派發（代碼 ${db.missionConfig.missionId}｜全四班共用）`;
+          showToast(`✅ 已同步至雲端！四班學生登入將進入戰役 ${db.missionConfig.missionId}`, "success");
+        } else {
+          if (badge) badge.textContent = `✓ 本機已派發（代碼 ${db.missionConfig.missionId}）`;
+          showToast("✅ 已儲存本機設定（未連線雲端試算表，僅限本機生效）", "warn");
+        }
       });
+    }
+
+    function seededShuffle(arr, seedStr) {
+      const copy = [...arr];
+      let seed = 2166136261;
+      const s = String(seedStr || "M-DEFAULT");
+      for (let i = 0; i < s.length; i++) {
+        seed ^= s.charCodeAt(i);
+        seed = Math.imul(seed, 16777619);
+      }
+      let a = seed >>> 0;
+      const rand = () => {
+        a |= 0; a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
     }
 
     function buildPoolFromConfig(cfg) {
@@ -1631,9 +1709,11 @@
           const existingIds = new Set(rangePool.map(q => q.id));
           rangePool = mistakeQs.filter(q => !existingIds.has(q.id)).concat(rangePool);
         }
-        if (cfg.rangeShuffle) rangePool = [...rangePool].sort(() => Math.random() - 0.5);
+        const seed = cfg.missionId || "M-DEFAULT";
+        if (cfg.rangeShuffle) rangePool = seededShuffle(rangePool, seed);
         pool = rangePool;
       } else if (cfg.selectMode === "bank") {
+        const seed = cfg.missionId || "M-DEFAULT";
         let bankPool = [];
         const bSize = cfg.bankSize || 30;
         const selBanks = new Set(cfg.selectedBanks || []);
@@ -1651,7 +1731,7 @@
         }
         if (cfg.bankDrawMode === "random") {
           const n = Math.max(1, cfg.bankRandomN || 20);
-          bankPool = [...bankPool].sort(() => Math.random() - 0.5).slice(0, Math.min(n, bankPool.length));
+          bankPool = seededShuffle(bankPool, seed).slice(0, Math.min(n, bankPool.length));
         }
         if (includeMistakes && mistakeQs.length > 0) {
           const existingIds = new Set(bankPool.map(q => q.id));
@@ -1659,16 +1739,17 @@
         }
         pool = bankPool;
       } else {
+        const seed = cfg.missionId || "M-DEFAULT";
         const count = Math.max(1, cfg.qcount || 40);
         const shuffle = !!cfg.shuffle;
         let basePool = QUESTIONS.filter(q => selectedUnits.includes(q.u));
         if (includeMistakes && mistakeQs.length > 0) {
-          const mOrder = shuffle ? [...mistakeQs].sort(() => Math.random() - 0.5) : mistakeQs;
+          const mOrder = shuffle ? seededShuffle(mistakeQs, seed) : mistakeQs;
           const rest = basePool.filter(q => !unitMistakeIds.has(q.id));
-          const restOrder = shuffle ? [...rest].sort(() => Math.random() - 0.5) : rest;
+          const restOrder = shuffle ? seededShuffle(rest, seed) : rest;
           pool = mOrder.concat(restOrder).slice(0, Math.min(count, basePool.length));
         } else {
-          if (shuffle) basePool = [...basePool].sort(() => Math.random() - 0.5);
+          if (shuffle) basePool = seededShuffle(basePool, seed);
           pool = basePool.slice(0, Math.min(count, basePool.length));
         }
       }
@@ -1684,11 +1765,19 @@
           showToast("題庫尚未設定完成，請聯繫老師確認出題設定", "error");
           return;
         }
+        const stu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
+        const mId = cfg.missionId || "M-DEFAULT";
+        if (stu) {
+          stu.activeMission = { missionId: mId, title: cfg.title || "老師派發戰役", startedAt: new Date().toISOString() };
+          saveDB();
+          syncStudentToCloud(currentUser);
+        }
         startQuizSession(pool, {
           mins: cfg.mins,
           style: cfg.style || "practice",
           showPy: !!cfg.showPy,
           scopeLabel: cfg.title || "老師派發戰役",
+          missionId: mId,
           isMistakeMode: false
         });
       });
@@ -2411,6 +2500,7 @@
         style: opts.style,
         showPy: opts.showPy,
         scopeLabel: opts.scopeLabel,
+        missionId: opts.missionId || "",
         isMistakeMode: opts.isMistakeMode,
         totalSeconds: opts.mins * 60,
         remainingSeconds: opts.mins * 60,
@@ -2753,10 +2843,12 @@
         if (clearedBoss) {
           stu.dragonBadges = (stu.dragonBadges || 0) + 1;
         }
+        stu.activeMission = null;
         stu.history.unshift({
           date: nowIso,
           weekId: getWeekId(nowIso),
           scope: quizState.scopeLabel,
+          missionId: quizState.missionId || "",
           total,
           correct,
           score,
@@ -3187,6 +3279,10 @@
     document.getElementById("btn-compete-refresh").addEventListener("click", renderCompeteTab);
 
     function renderTeacherDashboard() {
+      const tBadge = document.getElementById("teacher-mission-saved-badge");
+      if (tBadge && db.missionConfig) {
+        tBadge.textContent = `✓ 生效中：${db.missionConfig.missionId || "M-DEFAULT"}（全四班共用）`;
+      }
       const clsFilter = document.getElementById("t-class-filter") ? document.getElementById("t-class-filter").value : "all";
       const stuList = Object.values(db.students)
         .filter(s => clsFilter === "all" || s.className === clsFilter)
@@ -3221,6 +3317,7 @@
                 <th class="py-2.5 pr-3">班級</th>
                 <th class="py-2.5 pr-3">座號</th>
                 <th class="py-2.5 pr-3">姓名 / 勇者暱稱</th>
+                <th class="py-2.5 pr-3">本戰役狀態</th>
                 <th class="py-2.5 pr-3">練習 / 徽章</th>
                 <th class="py-2.5 pr-3">最近成績</th>
                 <th class="py-2.5 pr-3">平均成績</th>
@@ -3235,11 +3332,20 @@
                 const avg = hist.length ? Math.round(hist.reduce((a, b) => a + b.score, 0) / hist.length) + " 分" : "--";
                 const mCnt = Object.keys(s.mistakes || {}).length;
                 const sKey = s.id || s.seat;
+                const curMId = (db.missionConfig && db.missionConfig.missionId) || "M-DEFAULT";
+                const doneEntry = hist.find(h => h.missionId === curMId);
+                let missionBadge = `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-xs">⏳ 未進入</span>`;
+                if (doneEntry) {
+                  missionBadge = `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">✅ 已完成 (${doneEntry.score}分)</span>`;
+                } else if (s.activeMission && s.activeMission.missionId === curMId) {
+                  missionBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-xs font-bold">⚔️ 作答中</span>`;
+                }
                 return `
                   <tr>
                     <td class="py-2.5 pr-3 font-medium text-slate-700">${escapeHtml(s.className || "-")}</td>
                     <td class="py-2.5 pr-3 font-bold text-slate-900">${escapeHtml(s.seat)}</td>
                     <td class="py-2.5 pr-3 text-slate-700">${escapeHtml(s.name || "-")} <span class="text-xs text-amber-700 font-medium">${s.nickname ? "(" + escapeHtml(s.nickname) + ")" : ""}</span></td>
+                    <td class="py-2.5 pr-3 whitespace-nowrap">${missionBadge}</td>
                     <td class="py-2.5 pr-3">${hist.length} 次 <span class="text-xs text-rose-600">🐉${s.dragonBadges || 0}</span></td>
                     <td class="py-2.5 pr-3">${lastScore}</td>
                     <td class="py-2.5 pr-3 font-semibold text-indigo-700">${avg}</td>
@@ -3454,6 +3560,11 @@ function doPost(e) {
     // Boot
     loadDB();
     initUnitCheckboxes();
+    if (db.cloudUrl) {
+      fetchMissionFromCloud().then(ok => {
+        if (ok && currentUser) renderStudentMissionCard();
+      });
+    }
   </script>
 </body>
 </html>
