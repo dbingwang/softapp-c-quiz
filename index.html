@@ -3256,9 +3256,15 @@
     });
 
     document.getElementById("btn-teacher-refresh").addEventListener("click", async () => {
+      showToast("⏳ 正在從雲端同步最新資料...", "info");
       const ok = await fetchAllFromCloud();
-      renderTeacherDashboard();
-      showToast(ok ? "已從雲端更新最新資料" : "已重新整理本機資料", "info");
+      try {
+        renderTeacherDashboard();
+      } catch (e) {
+        console.error("Teacher dashboard render error:", e);
+        showToast("後台畫面渲染發生錯誤：" + e.message, "error");
+      }
+      showToast(ok ? "已從雲端更新最新資料" : "無法連線雲端，已顯示本機資料", ok ? "success" : "warn");
     });
 
 
@@ -3269,16 +3275,18 @@
       CLASS_LIST.forEach(c => {
         stats[c] = { className: c, students: 0, sessions: 0, totalCorrect: 0, scoreSum: 0, passCount: 0 };
       });
-      Object.values(db.students).forEach(s => {
+      Object.values(db.students || {}).forEach(s => {
+        if (!s || typeof s !== "object") return;
         const c = s.className;
         if (!stats[c]) return;
-        const hist = s.history || [];
+        const hist = Array.isArray(s.history) ? s.history : [];
         if (hist.length > 0) stats[c].students++;
         hist.forEach(h => {
+          if (!h || typeof h !== "object") return;
           stats[c].sessions++;
-          stats[c].totalCorrect += (h.correct || 0);
-          stats[c].scoreSum += (h.score || 0);
-          if ((h.score || 0) >= 60) stats[c].passCount++;
+          stats[c].totalCorrect += (Number(h.correct) || 0);
+          stats[c].scoreSum += (Number(h.score) || 0);
+          if ((Number(h.score) || 0) >= 60) stats[c].passCount++;
         });
       });
       return Object.values(stats).map(st => ({
@@ -3430,8 +3438,9 @@
       const clsSumWrap = document.getElementById("teacher-class-missions-summary");
       if (clsSumWrap) {
         clsSumWrap.innerHTML = CLASS_LIST.map(c => {
-          const mc = getActiveMissionForClass(c);
-          const unitTxt = (mc.units || []).length === 6 ? "全1~6單元" : "單元" + (mc.units || []).join(",");
+          const mc = getActiveMissionForClass(c) || DEFAULT_MISSION_CONFIG;
+          const uArr = Array.isArray(mc.units) ? mc.units : [1, 2, 3, 4, 5, 6];
+          const unitTxt = uArr.length === 6 ? "全1~6單元" : "單元" + uArr.join(",");
           return `
             <div class="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
               <div class="font-bold text-slate-800">${c}</div>
@@ -3442,20 +3451,22 @@
         }).join("");
       }
       const clsFilter = document.getElementById("t-class-filter") ? document.getElementById("t-class-filter").value : "all";
-      const stuList = Object.values(db.students)
-        .filter(s => clsFilter === "all" || s.className === clsFilter)
-        .sort((a, b) => (a.className || "").localeCompare(b.className || "") || String(a.seat || "").localeCompare(String(b.seat || "")));
+      const stuList = Object.values(db.students || {})
+        .filter(s => s && typeof s === "object" && (clsFilter === "all" || s.className === clsFilter))
+        .sort((a, b) => String(a.className || "").localeCompare(String(b.className || "")) || String(a.seat || "").localeCompare(String(b.seat || "")));
       let totalSessions = 0, scoreSum = 0, totalMistakes = 0;
       const mistakeCounter = {};
 
       stuList.forEach(s => {
-        const hist = s.history || [];
+        const hist = Array.isArray(s.history) ? s.history : [];
         totalSessions += hist.length;
-        hist.forEach(h => scoreSum += h.score);
-        const mKeys = Object.keys(s.mistakes || {});
+        hist.forEach(h => { if (h && typeof h === "object") scoreSum += (Number(h.score) || 0); });
+        const mObj = (s.mistakes && typeof s.mistakes === "object") ? s.mistakes : {};
+        const mKeys = Object.keys(mObj);
         totalMistakes += mKeys.length;
         mKeys.forEach(qId => {
-          mistakeCounter[qId] = (mistakeCounter[qId] || 0) + (s.mistakes[qId].count || 1);
+          const mItem = mObj[qId];
+          mistakeCounter[qId] = (mistakeCounter[qId] || 0) + ((mItem && mItem.count) || 1);
         });
       });
 
@@ -3486,10 +3497,10 @@
             </thead>
             <tbody class="divide-y divide-slate-100">
               ${stuList.map(s => {
-                const hist = s.history || [];
-                const lastScore = hist.length ? hist[0].score + " 分" : "--";
-                const avg = hist.length ? Math.round(hist.reduce((a, b) => a + b.score, 0) / hist.length) + " 分" : "--";
-                const mCnt = Object.keys(s.mistakes || {}).length;
+                const hist = Array.isArray(s.history) ? s.history.filter(h => h && typeof h === "object") : [];
+                const lastScore = hist.length ? (Number(hist[0].score) || 0) + " 分" : "--";
+                const avg = hist.length ? Math.round(hist.reduce((a, b) => a + (Number(b.score) || 0), 0) / hist.length) + " 分" : "--";
+                const mCnt = (s.mistakes && typeof s.mistakes === "object") ? Object.keys(s.mistakes).length : 0;
                 const sKey = s.id || s.seat;
                 const curMId = getActiveMissionForClass(s.className).missionId || "M-DEFAULT";
                 const doneEntry = hist.find(h => h.missionId === curMId);
