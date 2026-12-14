@@ -739,7 +739,7 @@
     const NUM_CIRCLES = ["①", "②", "③", "④"];
 
     // 若老師部署完成 Google Apps Script，可直接將網址貼在下方雙引號內，學生打開網頁即自動連線！
-    const DEFAULT_CLOUD_API_URL = "https://script.google.com/macros/s/AKfycbyjuxAveDtUqmSa-VOlEzy2jzCzfcVQiVEkk2yFNpJabekZ9j4JwUPeY-obhc8EWLeQ/exec";
+    const DEFAULT_CLOUD_API_URL = "https://script.google.com/macros/s/AKfycby5mSlyG142N08yPlJhRvDnnbE77TrDCWQt941M5FM2R47KUaUCyFBlLk16_6rR6H-94A/exec";
     const TEACHER_PASSCODE_KEY = "softapp_teacher_pwd";
     const STORAGE_KEY = "softapp_quiz_db_v1";
 
@@ -789,7 +789,8 @@
             Object.keys(db.students).forEach(k => {
               if (k.startsWith("__SYSTEM_")) delete db.students[k];
             });
-            db.cloudUrl = parsed.cloudUrl || DEFAULT_CLOUD_API_URL;
+            const legacyUrl = "https://script.google.com/macros/s/AKfycbyjuxAveDtUqmSa-VOlEzy2jzCzfcVQiVEkk2yFNpJabekZ9j4JwUPeY-obhc8EWLeQ/exec";
+            db.cloudUrl = (!parsed.cloudUrl || parsed.cloudUrl === legacyUrl) ? DEFAULT_CLOUD_API_URL : parsed.cloudUrl;
             if (parsed.missionConfig) {
               db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...parsed.missionConfig };
             }
