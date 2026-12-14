@@ -3199,6 +3199,23 @@
     // 8. TEACHER DASHBOARD & CLOUD SETUP
     // =========================================================
     document.getElementById("btn-open-teacher").addEventListener("click", () => {
+      const doTeacherLogin = () => {
+        const inp = document.getElementById("teacher-pwd-input");
+        const val = inp ? inp.value.trim() : "";
+        if (val !== getTeacherPwd()) {
+          showToast("教師密碼錯誤", "error");
+          return;
+        }
+        closeModal();
+        renderTeacherDashboard();
+        showView("view-teacher");
+        if (db.cloudUrl) {
+          fetchAllFromCloud().then(ok => {
+            if (ok) renderTeacherDashboard();
+          });
+        }
+      };
+
       openModal("進入教師管理後台", `
         <p class="mb-3">請輸入教師管理密碼：</p>
         <input id="teacher-pwd-input" type="password" placeholder="輸入教師密碼" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 outline-none focus:ring-2 focus:ring-indigo-500" />
@@ -3208,19 +3225,22 @@
           text: "登入後台",
           className: "px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white",
           close: false,
-          onClick: async () => {
-            const val = document.getElementById("teacher-pwd-input").value;
-            if (val !== getTeacherPwd()) {
-              showToast("教師密碼錯誤", "error");
-              return;
-            }
-            closeModal();
-            await fetchAllFromCloud();
-            renderTeacherDashboard();
-            showView("view-teacher");
-          }
+          onClick: doTeacherLogin
         }
       ]);
+
+      setTimeout(() => {
+        const inp = document.getElementById("teacher-pwd-input");
+        if (inp) {
+          inp.focus();
+          inp.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              doTeacherLogin();
+            }
+          });
+        }
+      }, 50);
     });
 
     document.getElementById("btn-teacher-back").addEventListener("click", () => {
@@ -3416,7 +3436,7 @@
       const clsFilter = document.getElementById("t-class-filter") ? document.getElementById("t-class-filter").value : "all";
       const stuList = Object.values(db.students)
         .filter(s => clsFilter === "all" || s.className === clsFilter)
-        .sort((a, b) => (a.className || "").localeCompare(b.className || "") || a.seat.localeCompare(b.seat));
+        .sort((a, b) => (a.className || "").localeCompare(b.className || "") || String(a.seat || "").localeCompare(String(b.seat || "")));
       let totalSessions = 0, scoreSum = 0, totalMistakes = 0;
       const mistakeCounter = {};
 
@@ -3619,7 +3639,7 @@
         });
       }
 
-      renderTeacherWorldMap(stuList);
+      try { renderTeacherWorldMap(stuList); } catch (e) { console.warn("Teacher map render error:", e); }
 
       // Class competition cards in Teacher Dashboard
       const tCompeteWrap = document.getElementById("t-compete-cards");
