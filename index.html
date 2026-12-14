@@ -513,9 +513,31 @@
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-4">
             <div>
               <h3 class="font-bold text-slate-900 text-lg">🎯 老師出題與戰役派發設定</h3>
-              <p class="text-xs text-slate-500">由老師統一設定單元、題數/指定題號/小題庫、作答時間與模式，儲存後學生即可直接進入參戰</p>
+              <p class="text-xs text-slate-500">可指定派發給單一班級、部分班級或全四班共用；儲存後對應班級學生即可進入該戰役</p>
             </div>
             <span id="teacher-mission-saved-badge" class="text-xs font-semibold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">✓ 已派發預設戰役</span>
+          </div>
+
+          <div class="bg-slate-50 rounded-xl border border-slate-200 p-3.5 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-slate-900 text-sm">0. 指定派發班級（可複選）</span>
+              <button id="btn-target-cls-all" type="button" class="text-xs text-indigo-600 hover:underline font-semibold">全選四班</button>
+            </div>
+            <div class="flex flex-wrap gap-2.5">
+              <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-sm font-medium cursor-pointer hover:border-indigo-400">
+                <input type="checkbox" class="target-class-cb rounded text-indigo-600" value="電僑三孝A" checked /> 電僑三孝A
+              </label>
+              <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-sm font-medium cursor-pointer hover:border-indigo-400">
+                <input type="checkbox" class="target-class-cb rounded text-indigo-600" value="電僑三孝B" checked /> 電僑三孝B
+              </label>
+              <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-sm font-medium cursor-pointer hover:border-indigo-400">
+                <input type="checkbox" class="target-class-cb rounded text-indigo-600" value="電僑三忠A" checked /> 電僑三忠A
+              </label>
+              <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-sm font-medium cursor-pointer hover:border-indigo-400">
+                <input type="checkbox" class="target-class-cb rounded text-indigo-600" value="電僑三忠B" checked /> 電僑三忠B
+              </label>
+            </div>
+            <div id="teacher-class-missions-summary" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1 text-xs"></div>
           </div>
           <div>
             <div class="flex items-center justify-between mb-3">
@@ -684,6 +706,24 @@
         </div>
       </div>
 
+      <!-- Teacher World Map Overview -->
+      <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 class="font-bold text-slate-900 text-base">🗺️ 全班試煉島即時進度地圖</h3>
+            <p class="text-xs text-slate-500">顯示篩選班級內每位學生目前推進的格子與地標（點上方「🔄 重新整理」可更新最新位置）</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 text-xs font-medium text-slate-600">
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span>已完成本戰役</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"></span>作答進行中</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-indigo-500 inline-block"></span>歷史紀錄</span>
+          </div>
+        </div>
+        <div class="rounded-xl overflow-hidden border border-slate-200 bg-slate-900">
+          <canvas id="t-world-map-canvas" width="960" height="537" class="w-full h-auto block"></canvas>
+        </div>
+      </div>
+
       <!-- Student Table -->
       <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -770,8 +810,14 @@
     let db = {
       cloudUrl: DEFAULT_CLOUD_API_URL,
       students: {},
-      missionConfig: { ...DEFAULT_MISSION_CONFIG }
+      missionConfig: { ...DEFAULT_MISSION_CONFIG },
+      classMissions: {}
     };
+
+    function getActiveMissionForClass(cls) {
+      if (cls && db.classMissions && db.classMissions[cls]) return db.classMissions[cls];
+      return db.missionConfig || DEFAULT_MISSION_CONFIG;
+    }
 
     let currentUser = null; // seat string
     let quizState = null;
@@ -793,6 +839,9 @@
             db.cloudUrl = (!parsed.cloudUrl || parsed.cloudUrl === legacyUrl) ? DEFAULT_CLOUD_API_URL : parsed.cloudUrl;
             if (parsed.missionConfig) {
               db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...parsed.missionConfig };
+            }
+            if (parsed.classMissions && typeof parsed.classMissions === "object") {
+              db.classMissions = parsed.classMissions;
             }
           }
         }
@@ -911,10 +960,10 @@
       }
     }
 
-    async function syncStudentToCloud(seat) {
+    async function syncStudentToCloud(seat, silent = false) {
       if (!db.cloudUrl || !db.students[seat]) return;
       const res = await cloudRequest({ action: "saveStudent", student: db.students[seat] });
-      if (res && res.ok) {
+      if (res && res.ok && !silent) {
         showToast("已同步至雲端紀錄", "success");
       }
     }
@@ -928,7 +977,8 @@
           className: "SYSTEM",
           seat: "MISSION",
           name: "老師派發戰役設定",
-          missionConfig: db.missionConfig
+          missionConfig: db.missionConfig,
+          classMissions: db.classMissions || {}
         }
       });
       return !!(res && res.ok);
@@ -939,6 +989,9 @@
       const res = await cloudRequest({ action: "getStudent", seat: MISSION_CLOUD_KEY });
       if (res && res.ok && res.student && res.student.missionConfig) {
         db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...res.student.missionConfig };
+        if (res.student.classMissions && typeof res.student.classMissions === "object") {
+          db.classMissions = res.student.classMissions;
+        }
         saveDB();
         return true;
       }
@@ -952,6 +1005,9 @@
         Object.keys(res.students).forEach(seat => {
           if (seat === MISSION_CLOUD_KEY && res.students[seat] && res.students[seat].missionConfig) {
             db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...res.students[seat].missionConfig };
+            if (res.students[seat].classMissions && typeof res.students[seat].classMissions === "object") {
+              db.classMissions = res.students[seat].classMissions;
+            }
           } else if (!seat.startsWith("__SYSTEM_")) {
             db.students[seat] = res.students[seat];
           }
@@ -1602,7 +1658,9 @@
     }
 
     function renderStudentMissionCard() {
-      const cfg = db.missionConfig || DEFAULT_MISSION_CONFIG;
+      const stu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
+      const clsName = stu ? stu.className : "";
+      const cfg = getActiveMissionForClass(clsName);
       const titleEl = document.getElementById("student-mission-title");
       const updEl = document.getElementById("student-mission-updated");
       const specsEl = document.getElementById("student-mission-specs");
@@ -1611,7 +1669,7 @@
       titleEl.textContent = cfg.title || DEFAULT_MISSION_CONFIG.title;
       const mIdText = cfg.missionId ? `戰役代碼 ${cfg.missionId}` : "預設戰役";
       const timeText = cfg.updatedAt ? ` · 派發於 ${new Date(cfg.updatedAt).toLocaleString("zh-TW", { hour12: false })}` : "";
-      updEl.textContent = `${mIdText}${timeText}（全四班同步）`;
+      updEl.textContent = `${mIdText}${timeText}（${clsName || "雲端"}同步）`;
 
       const unitText = cfg.units.length === 6 ? "第 1～6 單元" : cfg.units.map(u => `單元${u}`).join("、");
       const modeText = cfg.selectMode === "range" ? "指定題號範圍" : cfg.selectMode === "bank" ? `小題庫(每${cfg.bankSize}題)` : `抽題 ${cfg.qcount} 題`;
@@ -1633,26 +1691,47 @@
       `).join("");
     }
 
+    const targetClsAllBtn = document.getElementById("btn-target-cls-all");
+    if (targetClsAllBtn) {
+      targetClsAllBtn.addEventListener("click", () => {
+        document.querySelectorAll(".target-class-cb").forEach(cb => cb.checked = true);
+      });
+    }
+
     const saveMissionBtn = document.getElementById("btn-save-mission");
     if (saveMissionBtn) {
       saveMissionBtn.addEventListener("click", async () => {
+        const selectedClasses = Array.from(document.querySelectorAll(".target-class-cb:checked")).map(cb => cb.value);
+        if (selectedClasses.length === 0) {
+          showToast("請至少選擇一個派發班級", "error");
+          return;
+        }
         const selectedUnits = Array.from(document.querySelectorAll(".unit-cb:checked")).map(cb => parseInt(cb.value, 10));
         if (selectedUnits.length === 0) {
           showToast("請至少選擇一個單元", "error");
           return;
         }
-        db.missionConfig = getConfigFromTeacherForm();
+        const newCfg = getConfigFromTeacherForm();
+        newCfg.targetClasses = selectedClasses;
+        if (!db.classMissions || typeof db.classMissions !== "object") db.classMissions = {};
+        selectedClasses.forEach(c => {
+          db.classMissions[c] = { ...newCfg };
+        });
+        if (selectedClasses.length === CLASS_LIST.length) {
+          db.missionConfig = { ...newCfg };
+        }
         saveDB();
         renderStudentMissionCard();
         const badge = document.getElementById("teacher-mission-saved-badge");
         if (badge) badge.textContent = "⏳ 正在同步至雲端...";
         const cloudOk = await syncMissionToCloud();
         renderTeacherDashboard();
+        const clsLabel = selectedClasses.length === CLASS_LIST.length ? "全四班共用" : selectedClasses.join("、");
         if (cloudOk) {
-          if (badge) badge.textContent = `✓ 已雲端派發（代碼 ${db.missionConfig.missionId}｜全四班共用）`;
-          showToast(`✅ 已同步至雲端！四班學生登入將進入戰役 ${db.missionConfig.missionId}`, "success");
+          if (badge) badge.textContent = `✓ 已雲端派發（${newCfg.missionId}｜${clsLabel}）`;
+          showToast(`✅ 已派發給「${clsLabel}」並同步雲端（代碼 ${newCfg.missionId}）`, "success");
         } else {
-          if (badge) badge.textContent = `✓ 本機已派發（代碼 ${db.missionConfig.missionId}）`;
+          if (badge) badge.textContent = `✓ 本機已派發（${newCfg.missionId}｜${clsLabel}）`;
           showToast("✅ 已儲存本機設定（未連線雲端試算表，僅限本機生效）", "warn");
         }
       });
@@ -1760,13 +1839,13 @@
     const enterBattleBtn = document.getElementById("btn-student-enter-battle");
     if (enterBattleBtn) {
       enterBattleBtn.addEventListener("click", () => {
-        const cfg = db.missionConfig || DEFAULT_MISSION_CONFIG;
+        const stu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
+        const cfg = getActiveMissionForClass(stu ? stu.className : null);
         const pool = buildPoolFromConfig(cfg);
         if (!pool.length) {
           showToast("題庫尚未設定完成，請聯繫老師確認出題設定", "error");
           return;
         }
-        const stu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
         const mId = cfg.missionId || "M-DEFAULT";
         if (stu) {
           stu.activeMission = { missionId: mId, title: cfg.title || "老師派發戰役", startedAt: new Date().toISOString() };
@@ -1826,7 +1905,12 @@
         .filter(s => (s.className || "") === myClass)
         .map(s => {
           const isMe = s.id === currentUser;
-          const latestPos = isMe ? heroPos : ((s.history && s.history[0] && s.history[0].heroPos) || 0);
+          const curMId = quizState.missionId || getActiveMissionForClass(s.className).missionId || "M-DEFAULT";
+          const livePos = (s.activeMission && s.activeMission.missionId === curMId && typeof s.activeMission.heroPos === "number")
+            ? s.activeMission.heroPos
+            : null;
+          const histPos = (s.history && s.history[0] && s.history[0].heroPos) || 0;
+          const latestPos = isMe ? heroPos : (livePos !== null ? livePos : histPos);
           const bestScore = (s.history && s.history[0] && s.history[0].score) || 0;
           return { ...s, isMe, latestPos, bestScore };
         })
@@ -2226,6 +2310,19 @@
           playSfx("hit");
         }
       }
+      if (currentUser && db.students[currentUser] && !quizState.isMistakeMode) {
+        const stu = db.students[currentUser];
+        stu.activeMission = {
+          missionId: quizState.missionId || "M-DEFAULT",
+          title: quizState.scopeLabel || "老師派發戰役",
+          heroPos: quizState.heroPos || 0,
+          stageGoal: quizState.stageGoal || 40,
+          startedAt: (stu.activeMission && stu.activeMission.startedAt) || new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        saveDB();
+        syncStudentToCloud(currentUser, true);
+      }
       updateRpgHud();
       renderWorldMapAndSidebar();
     }
@@ -2535,6 +2632,22 @@
       startBattleLoop();
       renderQuizQuestion();
       renderQuizNav();
+      if (window._mapLiveSyncTimer) clearInterval(window._mapLiveSyncTimer);
+      if (db.cloudUrl && !opts.isMistakeMode) {
+        fetchAllFromCloud().then(ok => {
+          if (ok && quizState) renderWorldMapAndSidebar();
+        });
+        window._mapLiveSyncTimer = setInterval(() => {
+          if (!quizState || document.getElementById("view-quiz").classList.contains("hidden")) {
+            clearInterval(window._mapLiveSyncTimer);
+            window._mapLiveSyncTimer = null;
+            return;
+          }
+          fetchAllFromCloud().then(ok => {
+            if (ok && quizState) renderWorldMapAndSidebar();
+          });
+        }, 12000);
+      }
     }
 
     function updateTimerDisplay() {
@@ -2765,6 +2878,7 @@
           className: "px-4 py-2 rounded-xl text-sm font-semibold bg-rose-600 text-white",
           onClick: () => {
             if (timerInterval) clearInterval(timerInterval);
+            if (window._mapLiveSyncTimer) { clearInterval(window._mapLiveSyncTimer); window._mapLiveSyncTimer = null; }
             if ("speechSynthesis" in window) window.speechSynthesis.cancel();
             if (currentUser && db.students[currentUser]) {
               renderDashboard();
@@ -2792,6 +2906,7 @@
 
     function finishQuiz() {
       if (timerInterval) clearInterval(timerInterval);
+      if (window._mapLiveSyncTimer) { clearInterval(window._mapLiveSyncTimer); window._mapLiveSyncTimer = null; }
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 
       const stu = (currentUser && db.students[currentUser]) ? db.students[currentUser] : null;
@@ -3282,7 +3397,21 @@
     function renderTeacherDashboard() {
       const tBadge = document.getElementById("teacher-mission-saved-badge");
       if (tBadge && db.missionConfig) {
-        tBadge.textContent = `✓ 生效中：${db.missionConfig.missionId || "M-DEFAULT"}（全四班共用）`;
+        tBadge.textContent = `✓ 雲端戰役已就緒`;
+      }
+      const clsSumWrap = document.getElementById("teacher-class-missions-summary");
+      if (clsSumWrap) {
+        clsSumWrap.innerHTML = CLASS_LIST.map(c => {
+          const mc = getActiveMissionForClass(c);
+          const unitTxt = (mc.units || []).length === 6 ? "全1~6單元" : "單元" + (mc.units || []).join(",");
+          return `
+            <div class="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+              <div class="font-bold text-slate-800">${c}</div>
+              <div class="text-[11px] text-indigo-700 font-mono truncate">${escapeHtml(mc.missionId || "M-DEFAULT")}</div>
+              <div class="text-[11px] text-slate-500 truncate">${escapeHtml(unitTxt)} · ${mc.selectMode === "range" ? "指定題號" : mc.selectMode === "bank" ? "小題庫" : (mc.qcount || 40) + "題"}</div>
+            </div>
+          `;
+        }).join("");
       }
       const clsFilter = document.getElementById("t-class-filter") ? document.getElementById("t-class-filter").value : "all";
       const stuList = Object.values(db.students)
@@ -3319,6 +3448,7 @@
                 <th class="py-2.5 pr-3">座號</th>
                 <th class="py-2.5 pr-3">姓名 / 勇者暱稱</th>
                 <th class="py-2.5 pr-3">本戰役狀態</th>
+                <th class="py-2.5 pr-3">🗺️ 地圖進度</th>
                 <th class="py-2.5 pr-3">練習 / 徽章</th>
                 <th class="py-2.5 pr-3">最近成績</th>
                 <th class="py-2.5 pr-3">平均成績</th>
@@ -3333,13 +3463,27 @@
                 const avg = hist.length ? Math.round(hist.reduce((a, b) => a + b.score, 0) / hist.length) + " 分" : "--";
                 const mCnt = Object.keys(s.mistakes || {}).length;
                 const sKey = s.id || s.seat;
-                const curMId = (db.missionConfig && db.missionConfig.missionId) || "M-DEFAULT";
+                const curMId = getActiveMissionForClass(s.className).missionId || "M-DEFAULT";
                 const doneEntry = hist.find(h => h.missionId === curMId);
                 let missionBadge = `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-xs">⏳ 未進入</span>`;
-                if (doneEntry) {
-                  missionBadge = `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">✅ 已完成 (${doneEntry.score}分)</span>`;
-                } else if (s.activeMission && s.activeMission.missionId === curMId) {
+                let mapPos = 0, mapGoal = 0;
+                if (s.activeMission && s.activeMission.missionId === curMId && typeof s.activeMission.heroPos === "number") {
+                  mapPos = s.activeMission.heroPos;
+                  mapGoal = s.activeMission.stageGoal || 40;
                   missionBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-xs font-bold">⚔️ 作答中</span>`;
+                } else if (doneEntry) {
+                  mapPos = doneEntry.heroPos || 0;
+                  mapGoal = doneEntry.stageGoal || doneEntry.total || 40;
+                  missionBadge = `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">✅ 已完成 (${doneEntry.score}分)</span>`;
+                } else if (hist.length > 0) {
+                  mapPos = hist[0].heroPos || 0;
+                  mapGoal = hist[0].stageGoal || hist[0].total || 40;
+                }
+                let mapCell = `<span class="text-xs text-slate-400">--</span>`;
+                if (mapGoal > 0) {
+                  const lmIdx = Math.min(LANDMARKS.length - 1, Math.floor((mapPos / Math.max(1, mapGoal)) * (LANDMARKS.length - 0.01)));
+                  const lmName = LANDMARKS[lmIdx] ? LANDMARKS[lmIdx].name : "";
+                  mapCell = `<span class="text-xs font-semibold text-slate-800">${mapPos}/${mapGoal} 格</span> <span class="text-[11px] text-indigo-600">${escapeHtml(lmName)}</span>`;
                 }
                 return `
                   <tr>
@@ -3347,14 +3491,20 @@
                     <td class="py-2.5 pr-3 font-bold text-slate-900">${escapeHtml(s.seat)}</td>
                     <td class="py-2.5 pr-3 text-slate-700">${escapeHtml(s.name || "-")} <span class="text-xs text-amber-700 font-medium">${s.nickname ? "(" + escapeHtml(s.nickname) + ")" : ""}</span></td>
                     <td class="py-2.5 pr-3 whitespace-nowrap">${missionBadge}</td>
+                    <td class="py-2.5 pr-3 whitespace-nowrap">${mapCell}</td>
                     <td class="py-2.5 pr-3">${hist.length} 次 <span class="text-xs text-rose-600">🐉${s.dragonBadges || 0}</span></td>
                     <td class="py-2.5 pr-3">${lastScore}</td>
                     <td class="py-2.5 pr-3 font-semibold text-indigo-700">${avg}</td>
                     <td class="py-2.5 pr-3 font-semibold text-rose-600">${mCnt} 題</td>
-                    <td class="py-2.5">
-                      <button type="button" data-reset-key="${escapeHtml(sKey)}" class="reset-pwd-btn text-xs px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-rose-50 hover:text-rose-700">
-                        重設密碼
-                      </button>
+                    <td class="py-2.5 whitespace-nowrap">
+                      <div class="flex items-center gap-1.5">
+                        <button type="button" data-edit-key="${escapeHtml(sKey)}" class="edit-stu-btn text-xs px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">
+                          ✏️ 編輯
+                        </button>
+                        <button type="button" data-reset-key="${escapeHtml(sKey)}" class="reset-pwd-btn text-xs px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-rose-50 hover:text-rose-700">
+                          重設密碼
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 `;
@@ -3362,6 +3512,90 @@
             </tbody>
           </table>
         `;
+
+        tableWrap.querySelectorAll(".edit-stu-btn").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sKey = btn.dataset.editKey;
+            const target = db.students[sKey];
+            if (!target) return;
+            const clsOpts = CLASS_LIST.map(c => `<option value="${c}" ${target.className === c ? "selected" : ""}>${c}</option>`).join("");
+            openModal(`編輯學生帳號（${escapeHtml(target.className || "")} 座號 ${escapeHtml(target.seat)}）`, `
+              <div class="space-y-3 text-sm">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">班級</label>
+                    <select id="edit-stu-class" class="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white">${clsOpts}</select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1">座號</label>
+                    <input id="edit-stu-seat" type="text" value="${escapeHtml(target.seat)}" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">真實姓名</label>
+                  <input id="edit-stu-name" type="text" value="${escapeHtml(target.name || "")}" placeholder="請輸入姓名" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">勇者暱稱（選填）</label>
+                  <input id="edit-stu-nick" type="text" maxlength="14" value="${escapeHtml(target.nickname || "")}" placeholder="不填則顯示座號" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">直接設定新密碼（選填，留空則維持原密碼）</label>
+                  <input id="edit-stu-pwd" type="text" placeholder="至少 3 個字元" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+                </div>
+                <p class="text-xs text-slate-500">註：修改班級或座號時，該生的成績與錯題紀錄會自動轉移至新帳號並同步雲端。</p>
+              </div>
+            `, [
+              { text: "取消" },
+              {
+                text: "儲存修改",
+                className: "px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white",
+                close: false,
+                onClick: () => {
+                  const newCls = document.getElementById("edit-stu-class").value;
+                  const newSeat = normalizeSeat(document.getElementById("edit-stu-seat").value);
+                  const newName = document.getElementById("edit-stu-name").value.trim();
+                  const newNick = document.getElementById("edit-stu-nick").value.trim();
+                  const newPwd = document.getElementById("edit-stu-pwd").value;
+                  if (!newSeat) {
+                    showToast("座號不能為空", "error");
+                    return;
+                  }
+                  if (newPwd && newPwd.length < 3) {
+                    showToast("新密碼請至少設定 3 個字元", "error");
+                    return;
+                  }
+                  const newKey = getStudentKey(newCls, newSeat);
+                  if (newKey !== sKey && db.students[newKey]) {
+                    showToast(`${newCls} 座號 ${newSeat} 已存在其他學生帳號，請先確認`, "error");
+                    return;
+                  }
+                  const updated = {
+                    ...target,
+                    id: newKey,
+                    className: newCls,
+                    seat: newSeat,
+                    name: newName,
+                    nickname: newNick
+                  };
+                  if (newPwd) {
+                    updated.pwdHash = hashPwd(newPwd);
+                  }
+                  if (newKey !== sKey) {
+                    delete db.students[sKey];
+                  }
+                  db.students[newKey] = updated;
+                  if (currentUser === sKey) currentUser = newKey;
+                  saveDB();
+                  syncStudentToCloud(newKey);
+                  closeModal();
+                  renderTeacherDashboard();
+                  showToast(`已更新 ${newCls} 座號 ${newSeat} 的帳號資料！`, "success");
+                }
+              }
+            ]);
+          });
+        });
 
         tableWrap.querySelectorAll(".reset-pwd-btn").forEach(btn => {
           btn.addEventListener("click", () => {
@@ -3384,6 +3618,8 @@
           });
         });
       }
+
+      renderTeacherWorldMap(stuList);
 
       // Class competition cards in Teacher Dashboard
       const tCompeteWrap = document.getElementById("t-compete-cards");
@@ -3410,6 +3646,100 @@
           `;
         }).join("");
       }
+    }
+
+    function renderTeacherWorldMap(stuList) {
+      const canvas = document.getElementById("t-world-map-canvas");
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+
+      if (worldMapImg && worldMapImg.complete && worldMapImg.naturalWidth > 0) {
+        ctx.drawImage(worldMapImg, 0, 0, W, H);
+      } else {
+        ctx.fillStyle = "#1e293b";
+        ctx.fillRect(0, 0, W, H);
+        if (worldMapImg && !worldMapImg._tHooked) {
+          worldMapImg._tHooked = true;
+          worldMapImg.addEventListener("load", () => renderTeacherDashboard());
+        }
+      }
+
+      const pts = LANDMARKS.map(lm => ({ x: lm.x * W, y: lm.y * H, name: lm.name }));
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.45)";
+      ctx.lineWidth = 4;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+      ctx.stroke();
+      ctx.restore();
+
+      pts.forEach((p, idx) => {
+        ctx.fillStyle = idx === pts.length - 1 ? "#ef4444" : "rgba(15,23,42,0.72)";
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      });
+
+      const posAtRatio = (ratio) => {
+        const clamped = Math.max(0, Math.min(1, ratio));
+        const segFloat = clamped * (pts.length - 1);
+        const segIdx = Math.min(pts.length - 2, Math.floor(segFloat));
+        const t = segFloat - segIdx;
+        return {
+          x: pts[segIdx].x + (pts[segIdx + 1].x - pts[segIdx].x) * t,
+          y: pts[segIdx].y + (pts[segIdx + 1].y - pts[segIdx].y) * t
+        };
+      };
+
+      stuList.forEach((s, idx) => {
+        const curMId = getActiveMissionForClass(s.className).missionId || "M-DEFAULT";
+        const hist = s.history || [];
+        const doneEntry = hist.find(h => h.missionId === curMId);
+        let pos = 0, goal = 0, pinColor = "#6366f1";
+        if (s.activeMission && s.activeMission.missionId === curMId && typeof s.activeMission.heroPos === "number") {
+          pos = s.activeMission.heroPos;
+          goal = s.activeMission.stageGoal || 40;
+          pinColor = "#f59e0b";
+        } else if (doneEntry) {
+          pos = doneEntry.heroPos || 0;
+          goal = doneEntry.stageGoal || doneEntry.total || 40;
+          pinColor = "#10b981";
+        } else if (hist.length > 0) {
+          pos = hist[0].heroPos || 0;
+          goal = hist[0].stageGoal || hist[0].total || 40;
+          pinColor = "#6366f1";
+        } else {
+          return;
+        }
+        const pt = posAtRatio(pos / Math.max(1, goal));
+        const angle = (idx % 8) * (Math.PI / 4);
+        const dist = 10 + Math.floor(idx / 8) * 6;
+        const px = pt.x + Math.cos(angle) * dist;
+        const py = pt.y + Math.sin(angle) * dist - 8;
+
+        ctx.fillStyle = pinColor;
+        ctx.beginPath();
+        ctx.arc(px, py, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        const tag = `${s.seat}${s.nickname ? s.nickname.slice(0, 3) : ""} ${pos}/${goal}`;
+        ctx.font = "bold 10px sans-serif";
+        ctx.textAlign = "center";
+        const tw = ctx.measureText(tag).width + 8;
+        ctx.fillStyle = "rgba(15,23,42,0.82)";
+        ctx.fillRect(px - tw / 2, py - 24, tw, 14);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(tag, px, py - 14);
+      });
     }
 
     document.getElementById("t-class-filter").addEventListener("change", renderTeacherDashboard);
