@@ -1009,7 +1009,10 @@
               db.classMissions = res.students[seat].classMissions;
             }
           } else if (!seat.startsWith("__SYSTEM_")) {
-            db.students[seat] = res.students[seat];
+            const inActiveQuiz = quizState && currentUser === seat && !document.getElementById("view-quiz").classList.contains("hidden");
+            if (!inActiveQuiz) {
+              db.students[seat] = res.students[seat];
+            }
           }
         });
         saveDB();
