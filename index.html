@@ -811,7 +811,8 @@
       cloudUrl: DEFAULT_CLOUD_API_URL,
       students: {},
       missionConfig: { ...DEFAULT_MISSION_CONFIG },
-      classMissions: {}
+      classMissions: {},
+      pendingCloudWrites: {}
     };
 
     function getActiveMissionForClass(cls) {
@@ -836,7 +837,12 @@
               if (k.startsWith("__SYSTEM_")) delete db.students[k];
             });
             const legacyUrl = "https://script.google.com/macros/s/AKfycbyjuxAveDtUqmSa-VOlEzy2jzCzfcVQiVEkk2yFNpJabekZ9j4JwUPeY-obhc8EWLeQ/exec";
-            db.cloudUrl = (!parsed.cloudUrl || parsed.cloudUrl === legacyUrl) ? DEFAULT_CLOUD_API_URL : parsed.cloudUrl;
+            // Preserve an intentionally selected local-only mode; only migrate the known obsolete URL.
+            db.cloudUrl = typeof parsed.cloudUrl !== "string" || parsed.cloudUrl === legacyUrl
+              ? DEFAULT_CLOUD_API_URL : parsed.cloudUrl.trim();
+            if (parsed.pendingCloudWrites && typeof parsed.pendingCloudWrites === "object" && !Array.isArray(parsed.pendingCloudWrites)) {
+              db.pendingCloudWrites = parsed.pendingCloudWrites;
+            }
             if (parsed.missionConfig) {
               db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...parsed.missionConfig };
             }
@@ -849,10 +855,19 @@
       updateCloudBadge();
     }
 
+    let localStorageWarningShown = false;
     function saveDB() {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-      } catch (e) { /* ignore */ }
+        localStorageWarningShown = false;
+        return true;
+      } catch (e) {
+        if (!localStorageWarningShown) {
+          localStorageWarningShown = true;
+          showToast("瀏覽器本機儲存失敗，請勿關閉頁面，並確認儲存空間及雲端同步。", "error");
+        }
+        return false;
+      }
     }
 
     function getTeacherPwd() {
@@ -930,120 +945,311 @@
     // =========================================================
     // 3. CLOUD SYNC (Google Apps Script Web App)
     // =========================================================
+    const CLOUD_TIMEOUT_MS = 25000;
+    const CLOUD_READ_RETRY_DELAY_MS = 750;
+    let cloudStatus = "unchecked";
+    let cloudStatusUrl = "";
+    let cloudStatusDetail = "";
+    let cloudRequestSequence = 0;
+    let cloudLastCompleted = 0;
+    let cloudWriteSequence = 0;
+    let lastCloudError = "";
+    let missionCloudVerified = false;
+    let allRead = null;
+    const cloudWriteQueues = new Map();
+    const cloudWriteVersions = new Map();
+
+    function validCloudUrl(url) {
+      try {
+        const parsed = new URL(url);
+        return parsed.protocol === "https:" && parsed.hostname === "script.google.com" &&
+          /^\/macros\/s\/[^/]+\/exec\/?$/.test(parsed.pathname) &&
+          !parsed.username && !parsed.password && !parsed.hash && !parsed.port;
+      } catch (_) { return false; }
+    }
+
+    function isRecord(value) {
+      return !!value && typeof value === "object" && !Array.isArray(value);
+    }
+
+    function pendingCloudCount() {
+      return Object.keys(db.pendingCloudWrites || {}).length;
+    }
+
     function updateCloudBadge() {
       const badge = document.getElementById("cloud-status-badge");
       const syncBtn = document.getElementById("btn-sync-now");
-      if (db.cloudUrl && db.cloudUrl.startsWith("https://")) {
-        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span>雲端已連線`;
-        badge.className = "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700";
-        if (syncBtn) syncBtn.classList.remove("hidden");
-      } else {
-        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-slate-400"></span>本機模式`;
-        badge.className = "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600";
-        if (syncBtn) syncBtn.classList.add("hidden");
-      }
+      if (!badge) return;
+      const configured = validCloudUrl(db.cloudUrl);
+      const status = !db.cloudUrl ? "local" : !configured ? "invalid" :
+        cloudStatusUrl === db.cloudUrl ? cloudStatus : "unchecked";
+      const labels = {
+        local: ["本機模式", "slate"],
+        invalid: ["雲端網址有誤", "amber"],
+        unchecked: ["雲端尚未驗證", "slate"],
+        connecting: ["雲端連線中…", "indigo"],
+        online: ["雲端已連線", "emerald"],
+        error: ["雲端同步失敗", "amber"]
+      };
+      const [label, color] = labels[status];
+      const pending = pendingCloudCount();
+      badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-' + color + '-500"></span>' +
+        label + (pending ? "｜" + pending + " 筆待同步" : "");
+      // Use explicit class names rather than relying on Tailwind to generate dynamic styles.
+      const styles = {
+        slate: "bg-slate-100 text-slate-600",
+        amber: "bg-amber-50 text-amber-800",
+        indigo: "bg-indigo-50 text-indigo-700",
+        emerald: "bg-emerald-50 text-emerald-700"
+      };
+      badge.className = "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium " + styles[color];
+      badge.title = (status === "invalid" ? "請輸入 Google Apps Script 的 /exec 網址" :
+        cloudStatusDetail || label) + (pending ? "；本機保留待同步資料" : "");
+      if (syncBtn) syncBtn.classList.toggle("hidden", !configured);
     }
 
-    let lastCloudError = "";
-    async function cloudRequest(payload) {
+    function resetCloudStatus() {
+      cloudStatus = "unchecked";
+      cloudStatusUrl = db.cloudUrl;
+      cloudStatusDetail = "";
       lastCloudError = "";
-      if (!db.cloudUrl || !db.cloudUrl.startsWith("https://")) {
-        lastCloudError = "未設定有效的 https:// 網址";
-        return null;
+      missionCloudVerified = false;
+      allRead = null;
+      // Ignore requests started for the previous endpoint.
+      cloudLastCompleted = ++cloudRequestSequence;
+      updateCloudBadge();
+    }
+
+    async function cloudRequestResult(payload) {
+      const url = db.cloudUrl;
+      if (!validCloudUrl(url)) {
+        return { data: null, error: "未設定有效的 Google Apps Script /exec 網址" };
       }
-      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 25000) : null;
-      try {
-        const res = await fetch(db.cloudUrl, {
-          method: "POST",
-          redirect: "follow",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify(payload),
-          signal: controller ? controller.signal : undefined
-        });
-        if (!res.ok) {
-          lastCloudError = `HTTP ${res.status} 錯誤`;
-          throw new Error(lastCloudError);
-        }
-        const rawText = await res.text();
+      const id = ++cloudRequestSequence;
+      if (cloudStatusUrl !== url || cloudStatus !== "online") {
+        cloudStatusUrl = url;
+        cloudStatus = "connecting";
+        cloudStatusDetail = "正在等待 Google Apps Script 回應";
+        updateCloudBadge();
+      }
+      // A read can be retried safely; a write must not be repeated blindly after a lost response.
+      const isRead = payload.action === "getAll" || payload.action === "getStudent";
+      let result = { data: null, error: "未知雲端錯誤" };
+      for (let attempt = 0; attempt < (isRead ? 2 : 1); attempt++) {
+        if (url !== db.cloudUrl) return { data: null, error: "雲端網址已變更" };
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), CLOUD_TIMEOUT_MS) : null;
+        let retryable = false;
         try {
-          return JSON.parse(rawText);
-        } catch (parseErr) {
-          lastCloudError = "雲端回傳非 JSON 格式（可能是登入或權限錯誤頁）";
-          console.warn("Cloud non-JSON response:", rawText.slice(0, 200));
-          return null;
+          const res = await fetch(url, {
+            method: "POST",
+            redirect: "follow",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify(payload),
+            signal: controller ? controller.signal : undefined
+          });
+          if (!res.ok) {
+            result = { data: null, error: "HTTP " + res.status + " 錯誤" };
+            retryable = res.status === 429 || res.status >= 500;
+          } else {
+            let data;
+            try { data = JSON.parse(await res.text()); }
+            catch (err) {
+              if (err && err.name === "AbortError") throw err;
+              result = { data: null, error: "雲端回傳非 JSON 格式（請檢查部署及存取權限）" };
+            }
+            if (data !== undefined) {
+              if (!isRecord(data) || typeof data.ok !== "boolean") {
+                result = { data: null, error: "雲端回應格式不符，請檢查 Apps Script 版本" };
+              } else if (payload.action === "getAll" && (!data.ok || !isRecord(data.students))) {
+                result = { data: null, error: "雲端未回傳有效的學生清單（getAll）" };
+              } else if (payload.action === "getStudent" && data.ok && !isRecord(data.student)) {
+                result = { data: null, error: "雲端未回傳有效的學生／戰役資料" };
+              } else if (payload.action === "saveStudent" && !data.ok) {
+                result = { data: null, error: "雲端未確認儲存成功" };
+              } else {
+                result = { data, error: "" };
+              }
+            }
+          }
+        } catch (err) {
+          retryable = true;
+          result = { data: null, error: err && err.name === "AbortError" ?
+            "連線逾時（超過 25 秒）" : "網路或跨網域連線失敗，請檢查網路及 Web App 部署" };
+        } finally {
+          if (timer) clearTimeout(timer);
         }
-      } catch (e) {
-        if (!lastCloudError) {
-          if (e && e.name === "AbortError") lastCloudError = "連線逾時（超過 25 秒）";
-          else lastCloudError = "網路或跨網域封鎖：" + (e && e.message ? e.message : String(e));
-        }
-        console.warn("Cloud sync error:", lastCloudError, e);
-        return null;
-      } finally {
-        if (timer) clearTimeout(timer);
+        if (!result.error || !retryable || !isRead || attempt === 1) break;
+        await new Promise(resolve => setTimeout(resolve, CLOUD_READ_RETRY_DELAY_MS));
       }
+      if (url !== db.cloudUrl) return { data: null, error: "雲端網址已變更" };
+      if (id >= cloudLastCompleted) {
+        cloudLastCompleted = id;
+        cloudStatusUrl = url;
+        cloudStatus = result.error ? "error" : "online";
+        cloudStatusDetail = result.error || "已收到有效的 Apps Script JSON 回應";
+        updateCloudBadge();
+      }
+      if (result.error) console.warn("Cloud sync:", payload.action, result.error);
+      return result;
+    }
+
+    async function cloudRequest(payload) {
+      const result = await cloudRequestResult(payload);
+      return result.data;
+    }
+
+    // Persist the pending marker before sending. Read operations cannot overwrite these records.
+    function markCloudPending(key) {
+      const token = Date.now() + "-" + (++cloudWriteSequence);
+      db.pendingCloudWrites[key] = token;
+      cloudWriteVersions.set(key, token);
+      saveDB();
+      updateCloudBadge();
+      return token;
+    }
+
+    function hasPendingCloudWrite(key) {
+      return Object.prototype.hasOwnProperty.call(db.pendingCloudWrites || {}, key);
+    }
+
+    function captureCloudReadGuard() {
+      return { pending: new Set(Object.keys(db.pendingCloudWrites || {})), versions: new Map(cloudWriteVersions) };
+    }
+
+    function protectedFromCloudRead(key, guard) {
+      return hasPendingCloudWrite(key) || guard.pending.has(key) ||
+        guard.versions.get(key) !== cloudWriteVersions.get(key);
+    }
+
+    // Serialize writes for each student/mission and coalesce superseded snapshots.
+    function queueCloudSave(key, makeStudent, silent) {
+      if (!db.cloudUrl) return Promise.resolve(false);
+      const token = markCloudPending(key);
+      const url = db.cloudUrl;
+      const previous = cloudWriteQueues.get(key) || Promise.resolve();
+      const task = previous.catch(() => false).then(async () => {
+        if (db.cloudUrl !== url || db.pendingCloudWrites[key] !== token) return false;
+        const student = makeStudent();
+        if (!student) return false;
+        const result = await cloudRequestResult({ action: "saveStudent", student });
+        const ok = !!(result.data && result.data.ok);
+        if (db.cloudUrl === url && db.pendingCloudWrites[key] === token) {
+          if (ok) delete db.pendingCloudWrites[key];
+          saveDB();
+          updateCloudBadge();
+          if (!silent) showToast(ok ? "已同步至雲端紀錄" :
+            "資料已保留於本機，尚未同步（" + result.error + "）", ok ? "success" : "warn");
+        }
+        return ok;
+      });
+      cloudWriteQueues.set(key, task);
+      task.finally(() => {
+        if (cloudWriteQueues.get(key) === task) cloudWriteQueues.delete(key);
+      });
+      return task;
     }
 
     async function syncStudentToCloud(seat, silent = false) {
-      if (!db.cloudUrl || !db.students[seat]) return;
-      const res = await cloudRequest({ action: "saveStudent", student: db.students[seat] });
-      if (res && res.ok && !silent) {
-        showToast("已同步至雲端紀錄", "success");
-      }
+      if (!db.students[seat]) return false;
+      return queueCloudSave(seat, () => db.students[seat], silent);
     }
 
     async function syncMissionToCloud() {
-      if (!db.cloudUrl) return false;
-      const res = await cloudRequest({
-        action: "saveStudent",
-        student: {
-          id: MISSION_CLOUD_KEY,
-          className: "SYSTEM",
-          seat: "MISSION",
-          name: "老師派發戰役設定",
-          missionConfig: db.missionConfig,
-          classMissions: db.classMissions || {}
-        }
-      });
-      return !!(res && res.ok);
+      const result = await queueCloudSave(MISSION_CLOUD_KEY, () => ({
+        id: MISSION_CLOUD_KEY,
+        className: "SYSTEM",
+        seat: "MISSION",
+        name: "老師派發戰役設定",
+        missionConfig: db.missionConfig,
+        classMissions: db.classMissions || {}
+      }), true);
+      if (result && !hasPendingCloudWrite(MISSION_CLOUD_KEY)) missionCloudVerified = true;
+      return result;
+    }
+
+    function applyCloudMission(student, guard) {
+      if (!isRecord(student) || !isRecord(student.missionConfig)) return false;
+      if (protectedFromCloudRead(MISSION_CLOUD_KEY, guard)) return false;
+      db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...student.missionConfig };
+      if (isRecord(student.classMissions)) db.classMissions = student.classMissions;
+      missionCloudVerified = true;
+      return true;
     }
 
     async function fetchMissionFromCloud() {
       if (!db.cloudUrl) return false;
-      const res = await cloudRequest({ action: "getStudent", seat: MISSION_CLOUD_KEY });
-      if (res && res.ok && res.student && res.student.missionConfig) {
-        db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...res.student.missionConfig };
-        if (res.student.classMissions && typeof res.student.classMissions === "object") {
-          db.classMissions = res.student.classMissions;
-        }
+      const url = db.cloudUrl;
+      const guard = captureCloudReadGuard();
+      const result = await cloudRequestResult({ action: "getStudent", seat: MISSION_CLOUD_KEY });
+      if (url !== db.cloudUrl) return false;
+      if (result.data && result.data.ok && applyCloudMission(result.data.student, guard)) {
         saveDB();
         return true;
       }
+      if (!hasPendingCloudWrite(MISSION_CLOUD_KEY) && !result.error) missionCloudVerified = false;
       return false;
     }
 
+    // A prior version could have saved completed local practices before an upload failed.
+    // Protect such a newer local record instead of silently replacing it with an older cloud copy.
+    function hasNewerLocalHistory(local, remote) {
+      const lh = local && Array.isArray(local.history) ? local.history : [];
+      const rh = remote && Array.isArray(remote.history) ? remote.history : [];
+      const newestRemote = rh.reduce((n, entry) => Math.max(n, Date.parse(entry && entry.date) || 0), 0);
+      return lh.some(entry => (Date.parse(entry && entry.date) || 0) > newestRemote);
+    }
+
     async function fetchAllFromCloud() {
-      if (!db.cloudUrl) return false;
-      const res = await cloudRequest({ action: "getAll" });
-      if (res && res.ok && res.students) {
-        Object.keys(res.students).forEach(seat => {
-          if (seat === MISSION_CLOUD_KEY && res.students[seat] && res.students[seat].missionConfig) {
-            db.missionConfig = { ...DEFAULT_MISSION_CONFIG, ...res.students[seat].missionConfig };
-            if (res.students[seat].classMissions && typeof res.students[seat].classMissions === "object") {
-              db.classMissions = res.students[seat].classMissions;
+      if (!db.cloudUrl) { lastCloudError = "尚未設定雲端網址"; return false; }
+      const url = db.cloudUrl;
+      if (allRead && allRead.url === url) return allRead.promise;
+      const guard = captureCloudReadGuard();
+      const entry = { url, promise: null };
+      entry.promise = (async () => {
+        const result = await cloudRequestResult({ action: "getAll" });
+        if (db.cloudUrl !== url || allRead !== entry) return false;
+        lastCloudError = result.error;
+        if (!result.data) return false;
+        const students = result.data.students;
+        if (!students[MISSION_CLOUD_KEY] && !hasPendingCloudWrite(MISSION_CLOUD_KEY)) missionCloudVerified = false;
+        Object.keys(students).forEach(seat => {
+          const record = students[seat];
+          if (seat === MISSION_CLOUD_KEY) {
+            applyCloudMission(record, guard);
+          } else if (!seat.startsWith("__SYSTEM_") && !["__proto__", "prototype", "constructor"].includes(seat) && isRecord(record)) {
+            const quizView = document.getElementById("view-quiz");
+            const inActiveQuiz = quizState && currentUser === seat && quizView && !quizView.classList.contains("hidden");
+            if (inActiveQuiz || protectedFromCloudRead(seat, guard)) return;
+            if (db.students[seat] && hasNewerLocalHistory(db.students[seat], record)) {
+              markCloudPending(seat);
+              return;
             }
-          } else if (!seat.startsWith("__SYSTEM_")) {
-            const inActiveQuiz = quizState && currentUser === seat && !document.getElementById("view-quiz").classList.contains("hidden");
-            if (!inActiveQuiz) {
-              db.students[seat] = res.students[seat];
-            }
+            db.students[seat] = record;
           }
         });
         saveDB();
+        updateCloudBadge();
         return true;
+      })();
+      allRead = entry;
+      try { return await entry.promise; }
+      finally { if (allRead === entry) allRead = null; }
+    }
+
+    function renderMissionCloudBadge() {
+      const badge = document.getElementById("teacher-mission-saved-badge");
+      if (!badge) return;
+      if (hasPendingCloudWrite(MISSION_CLOUD_KEY)) {
+        badge.textContent = "⚠ 本機戰役待同步";
+        badge.className = "text-xs font-semibold px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200";
+      } else if (missionCloudVerified && cloudStatus === "online") {
+        badge.textContent = "✓ 雲端戰役已就緒";
+        badge.className = "text-xs font-semibold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200";
+      } else {
+        badge.textContent = "本機戰役（尚未確認雲端）";
+        badge.className = "text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200";
       }
-      return false;
     }
 
     // =========================================================
@@ -1059,21 +1265,30 @@
       return `${cls}-${seat}`;
     }
 
+    let seatCheckSequence = 0;
     async function checkSeatRegistration() {
+      const checkId = ++seatCheckSequence;
       const cls = classSelect.value;
       const seat = normalizeSeat(seatInput.value);
       if (!seat) {
         nameWrap.classList.add("hidden");
         confirmWrap.classList.add("hidden");
         hintBox.classList.add("hidden");
-        return;
+        return false;
       }
       const key = getStudentKey(cls, seat);
       if (!db.students[key] && db.cloudUrl) {
-        const res = await cloudRequest({ action: "getStudent", seat: key });
-        if (res && res.ok && res.student) {
-          db.students[key] = res.student;
+        const result = await cloudRequestResult({ action: "getStudent", seat: key });
+        if (checkId !== seatCheckSequence || classSelect.value !== cls || normalizeSeat(seatInput.value) !== seat) return false;
+        if (result.data && result.data.ok) {
+          db.students[key] = result.data.student;
           saveDB();
+        } else if (!result.data) {
+          nameWrap.classList.add("hidden");
+          confirmWrap.classList.add("hidden");
+          hintBox.textContent = "目前無法向雲端確認座號，為避免覆蓋既有帳號，請恢復連線後再登入／註冊。";
+          hintBox.classList.remove("hidden");
+          return false;
         }
       }
       const exists = !!db.students[key];
@@ -1088,6 +1303,7 @@
         hintBox.textContent = `歡迎回來，${cls} 座號 ${seat}${db.students[key].name ? "（" + db.students[key].name + "）" : ""}！請輸入密碼登入。`;
         hintBox.classList.remove("hidden");
       }
+      return true;
     }
 
     seatInput.addEventListener("blur", checkSeatRegistration);
@@ -1100,7 +1316,11 @@
       const pwd = document.getElementById("login-pwd").value;
       if (!seat || !pwd) return;
 
-      await checkSeatRegistration();
+      const registrationChecked = await checkSeatRegistration();
+      if (!registrationChecked || classSelect.value !== cls || normalizeSeat(seatInput.value) !== seat) {
+        showToast("未能確認座號，請檢查網路後再試。", "warn");
+        return;
+      }
       const key = getStudentKey(cls, seat);
 
       if (!db.students[key]) {
@@ -2676,7 +2896,7 @@
           fetchAllFromCloud().then(ok => {
             if (ok && quizState) renderWorldMapAndSidebar();
           });
-        }, 12000);
+        }, 30000);
       }
     }
 
@@ -3241,7 +3461,7 @@
         try { renderTeacherDashboard(); } catch (e) { console.error("Teacher dashboard error:", e); }
         if (db.cloudUrl) {
           fetchAllFromCloud().then(ok => {
-            if (ok) renderTeacherDashboard();
+            renderTeacherDashboard();
           });
         }
       };
@@ -3278,15 +3498,25 @@
     });
 
     document.getElementById("btn-teacher-refresh").addEventListener("click", async () => {
+      const button = document.getElementById("btn-teacher-refresh");
+      if (button.disabled) return;
+      button.disabled = true;
+      const oldText = button.textContent;
+      button.textContent = "⏳ 同步中…";
       showToast("⏳ 正在從雲端同步最新資料...", "info");
-      const ok = await fetchAllFromCloud();
       try {
+        const ok = await fetchAllFromCloud();
         renderTeacherDashboard();
-      } catch (e) {
-        console.error("Teacher dashboard render error:", e);
-        showToast("後台畫面渲染發生錯誤：" + e.message, "error");
+        const pending = pendingCloudCount();
+        showToast(ok ? "已從雲端更新最新資料" + (pending ? "；" + pending + " 筆本機待同步資料已保留" : "") :
+          "無法連線雲端（" + (lastCloudError || "未知錯誤") + "），已顯示本機資料", ok ? "success" : "warn");
+      } catch (err) {
+        console.error("Teacher dashboard refresh error:", err);
+        showToast("後台更新失敗，原本機資料保留。", "error");
+      } finally {
+        button.textContent = oldText;
+        button.disabled = false;
       }
-      showToast(ok ? "已從雲端更新最新資料" : `無法連線雲端（${lastCloudError || "未知錯誤"}），已顯示本機資料`, ok ? "success" : "warn");
     });
 
 
@@ -3453,10 +3683,7 @@
     document.getElementById("btn-compete-refresh").addEventListener("click", renderCompeteTab);
 
     function renderTeacherDashboard() {
-      const tBadge = document.getElementById("teacher-mission-saved-badge");
-      if (tBadge && db.missionConfig) {
-        tBadge.textContent = `✓ 雲端戰役已就緒`;
-      }
+      renderMissionCloudBadge();
       const clsSumWrap = document.getElementById("teacher-class-missions-summary");
       if (clsSumWrap) {
         clsSumWrap.innerHTML = CLASS_LIST.map(c => {
@@ -3907,6 +4134,8 @@ function doPost(e) {
             <label class="block font-semibold text-slate-700 mb-1">Google Apps Script Web App 網址：</label>
             <input id="input-cloud-url" type="url" value="${escapeHtml(db.cloudUrl || "")}" placeholder="https://script.google.com/macros/s/.../exec"
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+            <button type="button" id="btn-cloud-default" class="mt-2 text-indigo-700 text-xs font-semibold hover:underline">還原預設部署網址</button>
+            <p class="mt-1 text-xs text-slate-500">儲存後將唯讀測試連線；不會清除或上傳學生資料。若只需本機練習，可清空網址。</p>
           </div>
         </div>
       `, [
@@ -3914,15 +4143,36 @@ function doPost(e) {
         {
           text: "儲存設定",
           className: "px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white",
-          onClick: () => {
-            db.cloudUrl = document.getElementById("input-cloud-url").value.trim();
+          close: false,
+          onClick: async () => {
+            const url = document.getElementById("input-cloud-url").value.trim();
+            if (url && !validCloudUrl(url)) {
+              showToast("請輸入正確的 Google Apps Script /exec 網址。", "error");
+              return;
+            }
+            db.cloudUrl = url;
             saveDB();
-            updateCloudBadge();
-            showToast(db.cloudUrl ? "已儲存雲端同步網址！" : "已切換為本機模式", "success");
+            resetCloudStatus();
+            closeModal();
+            if (!url) {
+              renderMissionCloudBadge();
+              showToast("已切換為本機模式，既有資料保留。", "success");
+              return;
+            }
+            showToast("已儲存網址，正在驗證雲端回應…", "info");
+            await fetchMissionFromCloud();
+            if (db.cloudUrl !== url) return;
+            renderTeacherDashboard();
+            showToast(cloudStatus === "online" ? "雲端連線測試成功" :
+              "雲端連線測試失敗：" + cloudStatusDetail, cloudStatus === "online" ? "success" : "warn");
           }
         }
       ]);
       setTimeout(() => {
+        const restoreBtn = document.getElementById("btn-cloud-default");
+        if (restoreBtn) restoreBtn.addEventListener("click", () => {
+          document.getElementById("input-cloud-url").value = DEFAULT_CLOUD_API_URL;
+        });
         const copyBtn = document.getElementById("btn-copy-gas");
         if (copyBtn) {
           copyBtn.addEventListener("click", () => {
