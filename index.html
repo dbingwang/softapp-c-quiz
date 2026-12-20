@@ -944,21 +944,41 @@
       }
     }
 
+    let lastCloudError = "";
     async function cloudRequest(payload) {
-      if (!db.cloudUrl || !db.cloudUrl.startsWith("https://")) return null;
+      lastCloudError = "";
+      if (!db.cloudUrl || !db.cloudUrl.startsWith("https://")) {
+        lastCloudError = "未設定有效的 https:// 網址";
+        return null;
+      }
       const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 25000) : null;
       try {
         const res = await fetch(db.cloudUrl, {
           method: "POST",
+          redirect: "follow",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify(payload),
           signal: controller ? controller.signal : undefined
         });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return await res.json();
+        if (!res.ok) {
+          lastCloudError = `HTTP ${res.status} 錯誤`;
+          throw new Error(lastCloudError);
+        }
+        const rawText = await res.text();
+        try {
+          return JSON.parse(rawText);
+        } catch (parseErr) {
+          lastCloudError = "雲端回傳非 JSON 格式（可能是登入或權限錯誤頁）";
+          console.warn("Cloud non-JSON response:", rawText.slice(0, 200));
+          return null;
+        }
       } catch (e) {
-        console.warn("Cloud sync error:", e);
+        if (!lastCloudError) {
+          if (e && e.name === "AbortError") lastCloudError = "連線逾時（超過 25 秒）";
+          else lastCloudError = "網路或跨網域封鎖：" + (e && e.message ? e.message : String(e));
+        }
+        console.warn("Cloud sync error:", lastCloudError, e);
         return null;
       } finally {
         if (timer) clearTimeout(timer);
@@ -3266,7 +3286,7 @@
         console.error("Teacher dashboard render error:", e);
         showToast("後台畫面渲染發生錯誤：" + e.message, "error");
       }
-      showToast(ok ? "已從雲端更新最新資料" : "無法連線雲端，已顯示本機資料", ok ? "success" : "warn");
+      showToast(ok ? "已從雲端更新最新資料" : `無法連線雲端（${lastCloudError || "未知錯誤"}），已顯示本機資料`, ok ? "success" : "warn");
     });
 
 
