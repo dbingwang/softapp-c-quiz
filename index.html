@@ -1730,7 +1730,7 @@
         includeMistakes: document.getElementById("input-include-mistakes").checked,
         unitRangeValues: typeof unitRangeValues !== "undefined" ? { ...unitRangeValues } : {},
         rangeShuffle: document.getElementById("input-range-shuffle").checked,
-        bankSize: typeof bankSize !== "undefined" ? bankSize : 30,
+        bankSize: typeof chunkSize !== "undefined" ? chunkSize : 30,
         selectedBanks: typeof selectedBanks !== "undefined" ? Array.from(selectedBanks) : [],
         bankDrawMode: (document.querySelector('input[name="bank-draw-mode"]:checked') || {}).value || "all",
         bankRandomN: Math.max(1, parseInt(document.getElementById("input-bank-random-n").value, 10) || 20),
@@ -1764,7 +1764,11 @@
         }).filter(Boolean);
         modeText = parts.length ? `指定題號(${parts.join(" ")})` : "指定題號範圍";
       } else if (cfg.selectMode === "bank") {
-        modeText = `小題庫(每${cfg.bankSize}題)`;
+        const bList = (cfg.selectedBanks || []).map(k => {
+          const m = String(k).match(/^(\d+)-(\d+)-(\d+)$/);
+          return m ? `U${m[1]}:${m[2]}-${m[3]}` : String(k);
+        });
+        modeText = bList.length ? `小題庫(${bList.join("、")})` : `小題庫(每${cfg.bankSize}題)`;
       }
       const styleText = cfg.style === "practice" ? "即時對戰（顯示解析）" : "模擬測驗模式";
 
@@ -1910,13 +1914,33 @@
         const seed = cfg.missionId || "M-DEFAULT";
         let bankPool = [];
         const bSize = cfg.bankSize || 30;
-        const selBanks = new Set(cfg.selectedBanks || []);
+        const selBanks = Array.from(cfg.selectedBanks || []);
+        const selBankSet = new Set(selBanks);
+        const addedIds = new Set();
+        const addQ = (q) => {
+          if (!addedIds.has(q.id)) {
+            addedIds.add(q.id);
+            bankPool.push(q);
+          }
+        };
         selectedUnits.forEach(u => {
           const uQs = QUESTIONS.filter(q => q.u === u);
-          const totalGroups = Math.ceil(uQs.length / bSize);
-          for (let g = 0; g < totalGroups; g++) {
-            if (selBanks.has(`${u}-${g}`)) {
-              bankPool = bankPool.concat(uQs.slice(g * bSize, (g + 1) * bSize));
+          // 1) Match exact Teacher UI format: `${u}-${start}-${end}` (e.g. "1-101-150")
+          selBanks.forEach(key => {
+            const m = String(key).match(/^(\d+)-(\d+)-(\d+)$/);
+            if (m && parseInt(m[1], 10) === u) {
+              const start = parseInt(m[2], 10);
+              const end = parseInt(m[3], 10);
+              uQs.filter(q => q.n >= start && q.n <= end).forEach(addQ);
+            }
+          });
+          // 2) Legacy fallback format: `${u}-${groupIndex}`
+          if (bankPool.filter(q => q.u === u).length === 0) {
+            const totalGroups = Math.ceil(uQs.length / bSize);
+            for (let g = 0; g < totalGroups; g++) {
+              if (selBankSet.has(`${u}-${g}`)) {
+                uQs.slice(g * bSize, (g + 1) * bSize).forEach(addQ);
+              }
             }
           }
         });
