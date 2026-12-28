@@ -198,7 +198,7 @@
               class="w-full py-4 px-6 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-extrabold rounded-xl shadow-lg transition text-lg cursor-pointer flex items-center justify-center gap-2">
               ⚔️ 立即進入冒險地圖參戰
             </button>
-            <p class="text-xs text-center text-indigo-200/80">提示：個人錯題本未滿連續答對 3 次的題目會自動優先納入戰役，最後關卡為高錯題率大魔王！</p>
+            <p class="text-xs text-center text-indigo-200/80">提示：戰役會從個人錯題本隨機抽入約 5% 複習（未滿連對 3 次），最後關卡為高錯題率大魔王！</p>
           </div>
         </div>
 
@@ -634,7 +634,7 @@
             <div class="mt-4 p-3 rounded-xl bg-rose-50/70 border border-rose-200 flex items-start gap-2.5">
               <input id="input-include-mistakes" type="checkbox" checked class="mt-0.5 rounded text-rose-600 w-4 h-4 cursor-pointer" />
               <label for="input-include-mistakes" class="text-xs text-slate-700 cursor-pointer leading-relaxed">
-                <strong class="text-rose-700">自動將「個人錯題本」加入本次練習</strong>（所選單元內的錯題會優先納入本次題庫；同一題需<strong>連續答對 3 次</strong>才會自動從錯題本移除）
+                <strong class="text-rose-700">隨機抽入約 5%「個人錯題本」複習</strong>（從所選單元錯題中隨機抽選約 5% 混入新題庫，不會全部出；同一題需<strong>連續答對 3 次</strong>才會移除）
               </label>
             </div>
           </div>
@@ -1575,7 +1575,13 @@
     // =========================================================
     function parseRangeNumbers(str) {
       const nums = new Set();
-      str.split(/[,，\s]+/).forEach(part => {
+      if (!str) return nums;
+      const normalized = String(str)
+        .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+        .replace(/[～~–—－﹣]/g, "-")
+        .replace(/\s*-\s*/g, "-")
+        .replace(/[、;；]+/g, ",");
+      normalized.split(/[,，\s]+/).forEach(part => {
         if (!part) return;
         const m = part.match(/^(\d+)-(\d+)$/);
         if (m) {
@@ -1620,13 +1626,11 @@
           showToast("請在「指定題號 / 範圍」輸入題號（例如 1-20），或點「挑題」勾選題目", "error");
           return;
         }
-        if (includeMistakes && mistakeQs.length > 0) {
-          const existingIds = new Set(rangePool.map(q => q.id));
-          const extra = mistakeQs.filter(q => !existingIds.has(q.id));
-          rangePool = extra.concat(rangePool);
-        }
         if (document.getElementById("input-range-shuffle").checked) {
-          rangePool = [...rangePool].sort(() => Math.random() - 0.5);
+          rangePool = randomShuffle(rangePool);
+        }
+        if (includeMistakes && mistakeQs.length > 0) {
+          rangePool = mixMistakesIntoPool(rangePool, mistakeQs, rangePool.length);
         }
         pool = rangePool;
       } else if (selectMode === "bank") {
@@ -1641,23 +1645,25 @@
           bankPool = [...bankPool].sort(() => Math.random() - 0.5).slice(0, Math.min(n, bankPool.length));
         }
         if (includeMistakes && mistakeQs.length > 0) {
-          const existingIds = new Set(bankPool.map(q => q.id));
-          const extra = mistakeQs.filter(q => !existingIds.has(q.id));
-          bankPool = extra.concat(bankPool);
+          bankPool = mixMistakesIntoPool(bankPool, mistakeQs, bankPool.length);
         }
         pool = bankPool;
       } else {
         const count = Math.max(1, parseInt(document.getElementById("input-qcount").value, 10) || 40);
         const shuffle = document.getElementById("input-shuffle").checked;
         let basePool = QUESTIONS.filter(q => selectedUnits.includes(q.u));
+        const targetCount = Math.min(count, basePool.length);
         if (includeMistakes && mistakeQs.length > 0) {
-          const mOrder = shuffle ? [...mistakeQs].sort(() => Math.random() - 0.5) : mistakeQs;
-          const rest = basePool.filter(q => !unitMistakeIds.has(q.id));
-          const restOrder = shuffle ? [...rest].sort(() => Math.random() - 0.5) : rest;
-          pool = mOrder.concat(restOrder).slice(0, Math.min(count, basePool.length));
+          const quota = Math.min(sampleMistakeQuota(targetCount), mistakeQs.length);
+          const pickedMistakes = randomShuffle(mistakeQs).slice(0, quota);
+          const pickedIds = new Set(pickedMistakes.map(q => q.id));
+          const rest = basePool.filter(q => !pickedIds.has(q.id));
+          const restOrder = shuffle ? randomShuffle(rest) : rest;
+          const restPicked = restOrder.slice(0, Math.max(0, targetCount - pickedMistakes.length));
+          pool = shuffle ? randomShuffle(pickedMistakes.concat(restPicked)) : mixMistakesIntoPool(restPicked, pickedMistakes, targetCount);
         } else {
-          if (shuffle) basePool = [...basePool].sort(() => Math.random() - 0.5);
-          pool = basePool.slice(0, Math.min(count, basePool.length));
+          if (shuffle) basePool = randomShuffle(basePool);
+          pool = basePool.slice(0, targetCount);
         }
       }
 
@@ -1707,6 +1713,12 @@
     }
 
     function getConfigFromTeacherForm() {
+      document.querySelectorAll(".unit-range-input").forEach(inp => {
+        const u = parseInt(inp.dataset.unit, 10);
+        if (!isNaN(u) && typeof unitRangeValues !== "undefined") {
+          unitRangeValues[u] = inp.value.trim();
+        }
+      });
       const units = Array.from(document.querySelectorAll(".unit-cb:checked")).map(cb => parseInt(cb.value, 10));
       return {
         missionId: generateMissionId(),
@@ -1744,7 +1756,16 @@
       updEl.textContent = `${mIdText}${timeText}（${clsName || "雲端"}同步）`;
 
       const unitText = cfg.units.length === 6 ? "第 1～6 單元" : cfg.units.map(u => `單元${u}`).join("、");
-      const modeText = cfg.selectMode === "range" ? "指定題號範圍" : cfg.selectMode === "bank" ? `小題庫(每${cfg.bankSize}題)` : `抽題 ${cfg.qcount} 題`;
+      let modeText = `抽題 ${cfg.qcount} 題`;
+      if (cfg.selectMode === "range") {
+        const parts = (cfg.units || []).map(u => {
+          const v = (cfg.unitRangeValues && cfg.unitRangeValues[u]) || "";
+          return v ? `U${u}:${v}` : "";
+        }).filter(Boolean);
+        modeText = parts.length ? `指定題號(${parts.join(" ")})` : "指定題號範圍";
+      } else if (cfg.selectMode === "bank") {
+        modeText = `小題庫(每${cfg.bankSize}題)`;
+      }
       const styleText = cfg.style === "practice" ? "即時對戰（顯示解析）" : "模擬測驗模式";
 
       const cards = [
@@ -1752,7 +1773,7 @@
         { k: "題庫方式", v: modeText },
         { k: "作答限時", v: cfg.mins > 0 ? `${cfg.mins} 分鐘` : "不限時" },
         { k: "對戰模式", v: styleText },
-        { k: "錯題強化", v: cfg.includeMistakes ? "個人錯題優先納入" : "一般題庫" },
+        { k: "錯題強化", v: cfg.includeMistakes ? "隨機抽入約 5% 錯題" : "一般題庫" },
         { k: "最終魔王", v: "👑 高錯題率大魔王" }
       ];
       specsEl.innerHTML = cards.map(c => `
@@ -1784,13 +1805,27 @@
           return;
         }
         const newCfg = getConfigFromTeacherForm();
+        if (newCfg.selectMode === "range") {
+          let matchedCnt = 0;
+          newCfg.units.forEach(u => {
+            const nums = parseRangeNumbers((newCfg.unitRangeValues && newCfg.unitRangeValues[u]) || "");
+            if (nums.size > 0) matchedCnt += QUESTIONS.filter(q => q.u === u && nums.has(q.n)).length;
+          });
+          if (matchedCnt === 0) {
+            showToast("請先在已勾選的單元輸入有效的題號範圍（例如：100-250）", "error");
+            return;
+          }
+        } else if (newCfg.selectMode === "bank" && (!newCfg.selectedBanks || newCfg.selectedBanks.length === 0)) {
+          showToast("請至少勾選一組小題庫", "error");
+          return;
+        }
         newCfg.targetClasses = selectedClasses;
         if (!db.classMissions || typeof db.classMissions !== "object") db.classMissions = {};
         selectedClasses.forEach(c => {
-          db.classMissions[c] = { ...newCfg };
+          db.classMissions[c] = JSON.parse(JSON.stringify(newCfg));
         });
         if (selectedClasses.length === CLASS_LIST.length) {
-          db.missionConfig = { ...newCfg };
+          db.missionConfig = JSON.parse(JSON.stringify(newCfg));
         }
         saveDB();
         renderStudentMissionCard();
@@ -1807,6 +1842,26 @@
           showToast("✅ 已儲存本機設定（未連線雲端試算表，僅限本機生效）", "warn");
         }
       });
+    }
+
+    const MISTAKE_SAMPLE_RATIO = 0.05;
+    function sampleMistakeQuota(totalCount) {
+      if (!totalCount || totalCount <= 0) return 0;
+      return Math.max(1, Math.round(totalCount * MISTAKE_SAMPLE_RATIO));
+    }
+    function mixMistakesIntoPool(mainPool, mistakeQs, ratioPoolSize) {
+      if (!mistakeQs || mistakeQs.length === 0) return mainPool;
+      const quota = sampleMistakeQuota(ratioPoolSize || mainPool.length);
+      const existingIds = new Set(mainPool.map(q => q.id));
+      const candidates = mistakeQs.filter(q => !existingIds.has(q.id));
+      if (candidates.length === 0 || quota <= 0) return mainPool;
+      const picked = randomShuffle(candidates).slice(0, Math.min(quota, candidates.length));
+      const result = [...mainPool];
+      picked.forEach(mq => {
+        const insertAt = Math.floor(Math.random() * (result.length + 1));
+        result.splice(insertAt, 0, mq);
+      });
+      return result;
     }
 
     function randomShuffle(arr) {
@@ -1842,14 +1897,14 @@
           }
         });
         if (rangePool.length === 0) {
-          rangePool = QUESTIONS.filter(q => selectedUnits.includes(q.u)).slice(0, 40);
-        }
-        if (includeMistakes && mistakeQs.length > 0) {
-          const existingIds = new Set(rangePool.map(q => q.id));
-          rangePool = mistakeQs.filter(q => !existingIds.has(q.id)).concat(rangePool);
+          console.warn("Range mission matched 0 questions:", cfg);
+          return [];
         }
         const seed = cfg.missionId || "M-DEFAULT";
         if (cfg.rangeShuffle) rangePool = randomShuffle(rangePool);
+        if (includeMistakes && mistakeQs.length > 0) {
+          rangePool = mixMistakesIntoPool(rangePool, mistakeQs, rangePool.length);
+        }
         pool = rangePool;
       } else if (cfg.selectMode === "bank") {
         const seed = cfg.missionId || "M-DEFAULT";
@@ -1866,15 +1921,15 @@
           }
         });
         if (bankPool.length === 0) {
-          bankPool = QUESTIONS.filter(q => selectedUnits.includes(q.u)).slice(0, bSize);
+          console.warn("Bank mission matched 0 questions:", cfg);
+          return [];
         }
         if (cfg.bankDrawMode === "random") {
           const n = Math.max(1, cfg.bankRandomN || 20);
           bankPool = randomShuffle(bankPool).slice(0, Math.min(n, bankPool.length));
         }
         if (includeMistakes && mistakeQs.length > 0) {
-          const existingIds = new Set(bankPool.map(q => q.id));
-          bankPool = mistakeQs.filter(q => !existingIds.has(q.id)).concat(bankPool);
+          bankPool = mixMistakesIntoPool(bankPool, mistakeQs, bankPool.length);
         }
         pool = bankPool;
       } else {
@@ -1882,14 +1937,18 @@
         const count = Math.max(1, cfg.qcount || 40);
         const shuffle = !!cfg.shuffle;
         let basePool = QUESTIONS.filter(q => selectedUnits.includes(q.u));
+        const targetCount = Math.min(count, basePool.length);
         if (includeMistakes && mistakeQs.length > 0) {
-          const mOrder = shuffle ? randomShuffle(mistakeQs) : mistakeQs;
-          const rest = basePool.filter(q => !unitMistakeIds.has(q.id));
+          const quota = Math.min(sampleMistakeQuota(targetCount), mistakeQs.length);
+          const pickedMistakes = randomShuffle(mistakeQs).slice(0, quota);
+          const pickedIds = new Set(pickedMistakes.map(q => q.id));
+          const rest = basePool.filter(q => !pickedIds.has(q.id));
           const restOrder = shuffle ? randomShuffle(rest) : rest;
-          pool = mOrder.concat(restOrder).slice(0, Math.min(count, basePool.length));
+          const restPicked = restOrder.slice(0, Math.max(0, targetCount - pickedMistakes.length));
+          pool = shuffle ? randomShuffle(pickedMistakes.concat(restPicked)) : mixMistakesIntoPool(restPicked, pickedMistakes, targetCount);
         } else {
           if (shuffle) basePool = randomShuffle(basePool);
-          pool = basePool.slice(0, Math.min(count, basePool.length));
+          pool = basePool.slice(0, targetCount);
         }
       }
       return arrangeBossStage(pool);
@@ -1908,7 +1967,7 @@
         renderStudentMissionCard();
         const pool = buildPoolFromConfig(cfg);
         if (!pool.length) {
-          showToast("題庫尚未設定完成，請聯繫老師確認出題設定", "error");
+          showToast(`戰役「${cfg.missionId || ""}」題號範圍無對應題目，請聯繫老師重新派發`, "error");
           return;
         }
         const mId = cfg.missionId || "M-DEFAULT";
